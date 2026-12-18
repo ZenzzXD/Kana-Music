@@ -5,6 +5,12 @@
     <external-files-path
         name="external_updates"
         path="Download/" />
+    <external-files-path
+        name="code_lyrics_movies"
+        path="Movies/" />
+    <cache-path
+        name="shared_cards"
+        path="shared/" />
     <!-- Legacy location used by older versions; kept so pending install notifications
          created before an update still resolve. -->
     <external-path

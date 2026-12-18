@@ -1,0 +1,447 @@
+package zen.kana.app.ui.components
+
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibilityScope
+import androidx.compose.animation.ExperimentalSharedTransitionApi
+import androidx.compose.animation.SharedTransitionScope
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Speaker
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.foundation.border
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import coil.compose.AsyncImage
+import zen.kana.app.R
+import zen.kana.app.data.model.Track
+import zen.kana.app.ui.motion.KanaFlowEngine
+import zen.kana.app.ui.motion.KanaFlowEngine.kanaElasticPress
+import zen.kana.app.ui.motion.KanaMotion
+import zen.kana.app.ui.theme.KanaAppTheme
+import zen.kana.app.ui.theme.Typography
+import kotlin.math.abs
+
+@OptIn(ExperimentalSharedTransitionApi::class)
+@Composable
+fun MiniPlayer(
+    track: Track,
+    isPlaying: Boolean,
+    isLoading: Boolean = false,
+    progress: Float = 0f,
+    progressProvider: (() -> Float)? = null,
+    onPlayPauseClick: () -> Unit,
+    onSkipNextClick: () -> Unit,
+    onSkipPreviousClick: (() -> Unit)? = null,
+    onFavoriteClick: (() -> Unit)? = null,
+    onAudioOutputClick: (() -> Unit)? = null,
+    onSwipeDown: (() -> Unit)? = null,
+    onClick: () -> Unit,
+    sharedTransitionScope: SharedTransitionScope? = null,
+    animatedVisibilityScope: AnimatedVisibilityScope? = null,
+    modifier: Modifier = Modifier
+) {
+    val colors = KanaAppTheme.colors
+    val haptic = LocalHapticFeedback.current
+    /* Latest isPlaying for gesture lambdas: pointerInput is keyed only on track.id (#19),*/
+    /* so the gesture must read the current play state without restarting on play/pause.*/
+    val latestIsPlaying by rememberUpdatedState(isPlaying)
+    var dragOffsetX by remember { mutableFloatStateOf(0f) }
+    var dragOffsetY by remember { mutableFloatStateOf(0f) }
+    var lockedAxis by remember { mutableIntStateOf(0) }
+    val interactionSource = remember { MutableInteractionSource() }
+
+    val animatedOffsetX by animateFloatAsState(
+        targetValue = dragOffsetX,
+        animationSpec = KanaFlowEngine.elasticSpring(),
+        label = "mini_swipe_offset_x"
+    )
+
+    val animatedOffsetY by animateFloatAsState(
+        targetValue = dragOffsetY,
+        animationSpec = KanaFlowEngine.elasticSpring(),
+        label = "mini_swipe_offset_y"
+    )
+
+    val liftProgress = ((-animatedOffsetY) / 140f).coerceIn(0f, 1f)
+    val dynamicCornerDp = (liftProgress * 18f).dp
+    val isGlass = colors.interfaceStyle == zen.kana.app.data.settings.InterfaceStyle.LIQUID_GLASS
+    val solidContainerColor = when {
+        isGlass && colors.isDark -> Color(0xB816171C)
+        isGlass -> Color(0xD9FFFFFF)
+        colors.isDark -> Color(0xF0141414)
+        else -> Color(0xF0F6F6F6)
+    }
+
+    /* HERO MORPH: sharedBounds on the whole mini surface. Shared-element modifiers*/
+    /* must come BEFORE size/clip/background so the bounds morph, then the visual*/
+    /* shape is applied on top (spec: "ukuran/clip SETELAH sharedElement").*/
+    val morphedModifier = if (sharedTransitionScope != null && animatedVisibilityScope != null) {
+        with(sharedTransitionScope) {
+            modifier
+                .sharedBounds(
+                    sharedContentState = rememberSharedContentState(key = "player-surface"),
+                    animatedVisibilityScope = animatedVisibilityScope,
+                    enter = androidx.compose.animation.fadeIn(KanaMotion.defaultEffects()),
+                    exit = androidx.compose.animation.fadeOut(KanaMotion.fastEffects())
+                )
+        }
+    } else {
+        modifier
+    }
+
+    Column(
+        modifier = morphedModifier
+            .fillMaxWidth()
+            .kanaElasticPress(interactionSource, pressedScale = 0.985f)
+            .graphicsLayer {
+                /* Fluid ColorOS 17-style upward lift & rubber-band expansion when swiping up*/
+                translationY = (animatedOffsetY * 0.62f).coerceIn(-96f, 34f)
+                val liftScale = 1f + (liftProgress * 0.025f)
+                scaleX = liftScale
+                scaleY = liftScale
+                alpha = (1f - (liftProgress * 0.12f)).coerceIn(0.88f, 1f)
+            }
+            .clip(RoundedCornerShape(topStart = dynamicCornerDp, topEnd = dynamicCornerDp))
+            .background(solidContainerColor)
+            .background(
+                Brush.linearGradient(
+                    0f to Color.White.copy(alpha = if (colors.isDark) (if (isGlass) 0.16f else 0.10f) else (if (isGlass) 0.7f else 0.55f)),
+                    0.5f to Color.Transparent,
+                    1f to Color.White.copy(alpha = if (isGlass) 0.06f else 0f)
+                )
+            )
+            .border(
+                width = if (isGlass) 1.dp else 0.8.dp,
+                brush = Brush.verticalGradient(
+                    listOf(
+                        Color.White.copy(alpha = if (isGlass) 0.5f else 0.35f),
+                        Color.Transparent
+                    )
+                ),
+                shape = RoundedCornerShape(topStart = dynamicCornerDp, topEnd = dynamicCornerDp)
+            )
+            .clickable(interactionSource = interactionSource, indication = null) { onClick() }
+            .pointerInput(track.id) {
+                detectDragGestures(
+                    onDragStart = {
+                        dragOffsetX = 0f
+                        dragOffsetY = 0f
+                        lockedAxis = 0
+                    },
+                    onDragEnd = {
+                        if (lockedAxis == 2) {
+                            if (dragOffsetY < -44f) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                dragOffsetX = 0f
+                                dragOffsetY = 0f
+                                lockedAxis = 0
+                                onClick()
+                            } else if (dragOffsetY > 48f) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                dragOffsetX = 0f
+                                dragOffsetY = 0f
+                                lockedAxis = 0
+                                if (onSwipeDown != null) {
+                                    onSwipeDown()
+                                } else if (latestIsPlaying) {
+                                    onPlayPauseClick()
+                                }
+                            } else {
+                                dragOffsetX = 0f
+                                dragOffsetY = 0f
+                                lockedAxis = 0
+                            }
+                        } else {
+                            if (dragOffsetX < -95f) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                dragOffsetX = 0f
+                                dragOffsetY = 0f
+                                lockedAxis = 0
+                                onSkipNextClick()
+                            } else if (dragOffsetX > 95f && onSkipPreviousClick != null) {
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                dragOffsetX = 0f
+                                dragOffsetY = 0f
+                                lockedAxis = 0
+                                onSkipPreviousClick()
+                            } else {
+                                dragOffsetX = 0f
+                                dragOffsetY = 0f
+                                lockedAxis = 0
+                            }
+                        }
+                    },
+                    onDragCancel = {
+                        dragOffsetX = 0f
+                        dragOffsetY = 0f
+                        lockedAxis = 0
+                    },
+                    onDrag = { change, dragAmount ->
+                        if (lockedAxis == 0) {
+                            val nextX = dragOffsetX + dragAmount.x
+                            val nextY = dragOffsetY + dragAmount.y
+                            if (abs(nextX) > 10f || abs(nextY) > 10f) {
+                                lockedAxis = if (abs(nextY) > abs(nextX) * 1.15f) 2 else 1
+                            }
+                        }
+                        if (lockedAxis == 2) {
+                            dragOffsetY = (dragOffsetY + dragAmount.y).coerceIn(-160f, 120f)
+                            change.consume()
+                        } else {
+                            dragOffsetX = (dragOffsetX + dragAmount.x).coerceIn(-180f, 180f)
+                            change.consume()
+                        }
+                    }
+                )
+            }
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(0.8.dp)
+                .background(colors.border.copy(alpha = 0.55f))
+        )
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 8.dp)
+                .graphicsLayer {
+                    translationX = animatedOffsetX * 0.42f
+                },
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier.size(44.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                AnimatedContent(
+                    targetState = track,
+                    contentKey = { it.id },
+                    transitionSpec = {
+                        (fadeIn(tween(220, easing = KanaFlowEngine.EmphasizedDecelerate)) +
+                            slideInHorizontally(animationSpec = KanaFlowEngine.fluidSpring()) { it / 6 })
+                            .togetherWith(
+                                fadeOut(tween(150, easing = KanaFlowEngine.EmphasizedAccelerate)) +
+                                    slideOutHorizontally(animationSpec = tween(150)) { -it / 6 }
+                            )
+                    },
+                    label = "mini_artwork"
+                ) { animatedTrack ->
+                    val artworkModifier = if (sharedTransitionScope != null && animatedVisibilityScope != null) {
+                        with(sharedTransitionScope) {
+                            Modifier.sharedElement(
+                                state = rememberSharedContentState(key = "art-${animatedTrack.id}"),
+                                animatedVisibilityScope = animatedVisibilityScope
+                            )
+                        }
+                    } else {
+                        Modifier
+                    }
+                    /* Morph-side artwork request matches the full player (768): both*/
+                    /* ends of the sharedElement ("art-<id>") resolve to the SAME*/
+                    /* cached bitmap so the morph never decodes mid-animation. This*/
+                    /* AnimatedContent slot only hosts the shared artwork; other*/
+                    /* (non-morph) mini contexts keep the small 160 request below.*/
+                    val artworkRequest = if (sharedTransitionScope != null && animatedVisibilityScope != null) {
+                        animatedTrack.thumbnailUrlForDisplay(768)
+                    } else {
+                        animatedTrack.thumbnailUrlForDisplay(160)
+                    }
+                    AsyncImage(
+                        model = artworkRequest,
+                        contentDescription = animatedTrack.title,
+                        modifier = artworkModifier
+                            .size(44.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(colors.card),
+                        contentScale = ContentScale.Crop
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.width(12.dp))
+
+            Column(
+                modifier = Modifier.weight(1f)
+            ) {
+                AnimatedContent(
+                    targetState = track,
+                    contentKey = { it.id },
+                    transitionSpec = {
+                        (fadeIn(tween(220, easing = KanaFlowEngine.EmphasizedDecelerate)) +
+                            slideInHorizontally(animationSpec = KanaFlowEngine.fluidSpring()) { it / 8 })
+                            .togetherWith(
+                                fadeOut(tween(150, easing = KanaFlowEngine.EmphasizedAccelerate))
+                            )
+                    },
+                    label = "mini_metadata"
+                ) { animatedTrack ->
+                    Column(
+                        modifier = if (sharedTransitionScope != null && animatedVisibilityScope != null) {
+                            with(sharedTransitionScope) {
+                                Modifier.sharedElement(
+                                    state = rememberSharedContentState(
+                                        key = "meta-${animatedTrack.id}"
+                                    ),
+                                    animatedVisibilityScope = animatedVisibilityScope
+                                )
+                            }
+                        } else {
+                            Modifier
+                        }
+                    ) {
+                        Text(
+                            text = animatedTrack.title,
+                            style = Typography.titleSmall.copy(fontSize = 14.sp),
+                            fontWeight = FontWeight.Bold,
+                            color = colors.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = animatedTrack.artist,
+                            style = Typography.bodySmall.copy(fontSize = 12.sp),
+                            fontWeight = FontWeight.Normal,
+                            color = colors.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            IconButton(
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    if (onAudioOutputClick != null) {
+                        onAudioOutputClick()
+                    } else if (onFavoriteClick != null) {
+                        onFavoriteClick()
+                    }
+                },
+                modifier = Modifier.size(38.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Speaker,
+                    contentDescription = "Cast / Audio Output",
+                    tint = colors.textMuted,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            if (isLoading) {
+                Box(
+                    modifier = Modifier.size(40.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    CircularProgressIndicator(
+                        color = colors.textPrimary,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            } else {
+                /* PLAY/PAUSE BREATHING: artwork & surface contract slightly when*/
+                /* paused (1.0 -> 0.92 handled on artwork below); the icon itself*/
+                /* morphs play <-> pause inside the same button.*/
+                IconButton(
+                    onClick = onPlayPauseClick,
+                    modifier = Modifier.size(40.dp)
+                ) {
+                    AnimatedContent(
+                        targetState = isPlaying,
+                        transitionSpec = {
+                            (scaleIn(
+                                initialScale = 0.6f,
+                                animationSpec = KanaMotion.fastSpring()
+                            ) + fadeIn(KanaMotion.fastEffects()))
+                                .togetherWith(
+                                    scaleOut(
+                                        targetScale = 0.6f,
+                                        animationSpec = tween(150)
+                                    ) + fadeOut(KanaMotion.fastEffects())
+                                )
+                        },
+                        label = "mini_playpause_morph"
+                    ) { playing ->
+                        Icon(
+                            painter = if (playing) painterResource(R.drawable.ic_kana_pause) else painterResource(R.drawable.ic_kana_play),
+                            contentDescription = if (playing) "Pause" else "Play",
+                            tint = colors.textPrimary,
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        val trackLineColor = colors.border.copy(alpha = 0.55f)
+        val activeLineColor = colors.textPrimary
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(2.dp)
+                .drawBehind {
+                    val p = (progressProvider?.invoke() ?: progress).coerceIn(0f, 1f)
+                    drawRect(color = trackLineColor, size = size)
+                    if (p > 0f) {
+                        drawRect(
+                            color = activeLineColor,
+                            topLeft = Offset.Zero,
+                            size = Size(width = size.width * p, height = size.height)
+                        )
+                    }
+                }
+        )
+    }
+}

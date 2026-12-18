@@ -1,0 +1,2030 @@
+package zen.kana.app.viewmodel
+
+import android.app.Application
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.net.Uri
+import android.os.Bundle
+import android.os.SystemClock
+import android.util.Log
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import zen.kana.app.data.model.CommentsResult
+import zen.kana.app.data.model.HomeSection
+import zen.kana.app.data.model.PlaylistBrowseDetails
+import zen.kana.app.data.model.Track
+import zen.kana.app.data.model.YtmComment
+import zen.kana.app.data.cache.HistoryStore
+import zen.kana.app.data.cache.UiSnapshot
+import zen.kana.app.data.cache.UiStateCache
+import zen.kana.app.data.offline.OfflineMusicManager
+import zen.kana.app.data.player.PlayerQueueManager
+import zen.kana.app.data.settings.AudioSubQuality
+import zen.kana.app.data.remote.MusicRepository
+import zen.kana.app.service.PlaybackService
+import zen.kana.app.widget.WIDGET_FAVORITES_CHANGED
+import zen.kana.app.widget.WIDGET_SOURCE_URL_KEY
+import zen.kana.app.widget.updateKanaWidgets
+import com.google.common.util.concurrent.ListenableFuture
+import com.google.common.util.concurrent.MoreExecutors
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+
+class MusicViewModel(application: Application) : AndroidViewModel(application) {
+
+    private companion object {
+        /* 3 pages x 3 rows x 3 columns of tiles. */
+        const val SPEED_DIAL_SLOTS = 27
+        /* Upper bound on how long the skip spinner may stay visible. */
+        const val LOADING_TRACK_TIMEOUT_MS = 15_000L
+    }
+
+    private val repository = MusicRepository.getInstance()
+    private val queueManager = PlayerQueueManager.getInstance()
+    private var controllerFuture: ListenableFuture<MediaController>? = null
+    private var mediaController: MediaController? = null
+
+    private val _currentTrack = MutableStateFlow<Track?>(null)
+    val currentTrack = _currentTrack.asStateFlow()
+
+    private val _isPlaying = MutableStateFlow(false)
+    val isPlaying = _isPlaying.asStateFlow()
+
+    private val _isLoadingTrack = MutableStateFlow(false)
+    val isLoadingTrack = _isLoadingTrack.asStateFlow()
+
+    private val _playbackPosition = MutableStateFlow(0L)
+    val playbackPosition = _playbackPosition.asStateFlow()
+
+    private val _bufferedPosition = MutableStateFlow(0L)
+    val bufferedPosition = _bufferedPosition.asStateFlow()
+
+    private val _duration = MutableStateFlow(0L)
+    val duration = _duration.asStateFlow()
+
+    private val _isPlayerExpanded = MutableStateFlow(false)
+    val isPlayerExpanded = _isPlayerExpanded.asStateFlow()
+
+    private val _homeSections = MutableStateFlow<List<HomeSection>>(emptyList())
+    val homeSections = _homeSections.asStateFlow()
+
+    private val _trendingTracks = MutableStateFlow<List<Track>>(emptyList())
+    val trendingTracks = _trendingTracks.asStateFlow()
+
+    private val _searchResults = MutableStateFlow<List<Track>>(emptyList())
+    val searchResults = _searchResults.asStateFlow()
+
+    private val _genreTracks = MutableStateFlow<List<Track>>(emptyList())
+    val genreTracks: StateFlow<List<Track>> = _genreTracks.asStateFlow()
+
+    private val _genreSections = MutableStateFlow<List<HomeSection>>(emptyList())
+    val genreSections: StateFlow<List<HomeSection>> = _genreSections.asStateFlow()
+
+    private val _isLoadingGenre = MutableStateFlow(false)
+    val isLoadingGenre: StateFlow<Boolean> = _isLoadingGenre.asStateFlow()
+
+    private val _activeBrowseDetails = MutableStateFlow<PlaylistBrowseDetails?>(null)
+    val activeBrowseDetails: StateFlow<PlaylistBrowseDetails?> = _activeBrowseDetails.asStateFlow()
+
+    private val _isLoadingBrowseDetails = MutableStateFlow(false)
+    val isLoadingBrowseDetails: StateFlow<Boolean> = _isLoadingBrowseDetails.asStateFlow()
+
+    private val _trackComments = MutableStateFlow(CommentsResult())
+    val trackComments: StateFlow<CommentsResult> = _trackComments.asStateFlow()
+
+    private val _isLoadingComments = MutableStateFlow(false)
+    val isLoadingComments: StateFlow<Boolean> = _isLoadingComments.asStateFlow()
+
+    private val _isPostingComment = MutableStateFlow(false)
+    val isPostingComment: StateFlow<Boolean> = _isPostingComment.asStateFlow()
+
+    private val _relatedTracks = MutableStateFlow<List<Track>>(emptyList())
+    val relatedTracks: StateFlow<List<Track>> = _relatedTracks.asStateFlow()
+
+    private val _suggestions = MutableStateFlow<List<String>>(emptyList())
+    val suggestions = _suggestions.asStateFlow()
+
+    private val favPrefs = getApplication<Application>().getSharedPreferences("kana_favorites", Context.MODE_PRIVATE)
+
+    private val _favorites = MutableStateFlow<List<Track>>(emptyList())
+    val favorites = _favorites.asStateFlow()
+
+    /* Optimistic likes whose server write has not been confirmed yet. Remote*/
+    /* sync must never delete these. */
+    private val pendingLikedIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /* Likes confirmed by the server; remote truth may delete anything else. */
+    private val confirmedLikedIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    private fun loadStoredFavorites(): List<Track> {
+        val jsonStr = favPrefs.getString("fav_list", null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(jsonStr)
+            val list = mutableListOf<Track>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optString("id")
+                if (id.isBlank()) continue
+                list.add(
+                    Track(
+                        id = id,
+                        url = obj.optString("url"),
+                        title = obj.optString("title"),
+                        artist = obj.optString("artist"),
+                        thumbnailUrl = obj.optString("thumbnailUrl"),
+                        durationSeconds = obj.optLong("durationSeconds", 0L),
+                        isFavorite = true
+                    )
+                )
+            }
+            list
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+
+    private fun saveStoredFavorites(list: List<Track>, onSaved: (() -> Unit)? = null) {
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val arr = JSONArray()
+                list.forEach { t ->
+                    val obj = JSONObject().apply {
+                        put("id", t.id)
+                        put("url", t.url)
+                        put("title", t.title)
+                        put("artist", t.artist)
+                        put("thumbnailUrl", t.thumbnailUrl)
+                        put("durationSeconds", t.durationSeconds)
+                    }
+                    arr.put(obj)
+                }
+                favPrefs.edit().putString("fav_list", arr.toString()).apply()
+                if (onSaved != null) {
+                    withContext(Dispatchers.Main.immediate) {
+                        onSaved.invoke()
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e("KanaVM", "Save favorites error: ${e.message}")
+            }
+        }
+    }
+
+    private val _isLoadingTrending = MutableStateFlow(false)
+    val isLoadingTrending = _isLoadingTrending.asStateFlow()
+
+    private val _isRefreshingHome = MutableStateFlow(false)
+    val isRefreshingHome = _isRefreshingHome.asStateFlow()
+
+    private val _isSearching = MutableStateFlow(false)
+    val isSearching = _isSearching.asStateFlow()
+
+    val isShuffle: StateFlow<Boolean> = queueManager.isShuffle
+    val repeatMode: StateFlow<Int> = queueManager.repeatMode
+    val consecutiveErrors: StateFlow<Int> = queueManager.consecutiveErrors
+
+    val authState = zen.kana.app.data.auth.AuthManager.getInstance().authState
+
+    val settingsManager = zen.kana.app.data.settings.SettingsManager.getInstance()
+    val themeMode = settingsManager.themeMode
+    val audioQuality = settingsManager.audioQuality
+
+    val audioOutputManager = zen.kana.app.data.audio.AudioOutputManager.getInstance(getApplication())
+    val audioDeviceState = audioOutputManager.deviceState
+    fun openAudioOutputSettings() = audioOutputManager.openAudioSettings()
+
+    private val historyStore = HistoryStore.getInstance(getApplication())
+    val recentlyPlayed = historyStore.recentlyPlayed
+    val searchRecents = historyStore.searchRecents
+    val playStats = historyStore.playStats
+    val dailyListeningMs = historyStore.dailyListeningMs
+
+    fun removeFromRecents(trackId: String) = historyStore.removeFromRecents(trackId)
+    fun clearRecentSearches() = historyStore.clearRecents()
+    /* Search recents hold query strings; the screen records one on every
+       submitted search so the recent list never implies "played earlier". */
+    fun recordSearchQuery(query: String) = historyStore.recordSearchQuery(query)
+
+    private val offlineManager = OfflineMusicManager.getInstance(getApplication())
+    val offlineTracks = offlineManager.offlineTracks
+    val downloadProgress = offlineManager.downloadProgress
+    val downloadErrors = offlineManager.downloadErrors
+
+    fun downloadTrack(track: Track, subQuality: AudioSubQuality = settingsManager.downloadSubQuality.value) {
+        offlineManager.downloadTrack(track, subQuality)
+    }
+
+    fun deleteOfflineTrack(trackId: String) {
+        offlineManager.deleteOfflineTrack(trackId)
+    }
+
+    fun isTrackDownloaded(trackId: String): Boolean = offlineManager.isDownloaded(trackId)
+
+    val playlistManager = zen.kana.app.data.playlist.PlaylistManager.getInstance(getApplication())
+    val playlists = playlistManager.playlists
+    val watchLaterTracks = playlistManager.watchLaterTracks
+
+    fun createPlaylist(name: String) = playlistManager.createPlaylist(name)
+    fun deletePlaylist(id: String) = playlistManager.deletePlaylist(id)
+    fun renamePlaylist(id: String, name: String) = playlistManager.renamePlaylist(id, name)
+    fun addTrackToPlaylist(id: String, track: Track) = playlistManager.addTrackToPlaylist(id, track)
+    fun removeTrackFromPlaylist(id: String, trackId: String) = playlistManager.removeTrackFromPlaylist(id, trackId)
+    fun toggleWatchLater(track: Track) = playlistManager.toggleWatchLater(track)
+    fun isTrackInWatchLater(trackId: String) = playlistManager.isTrackInWatchLater(trackId)
+    fun removeFromWatchLater(trackId: String) = playlistManager.removeFromWatchLater(trackId)
+
+    fun playWatchLater(startTrack: Track? = null, shuffle: Boolean = false) {
+        val tracks = watchLaterTracks.value
+        if (tracks.isEmpty()) return
+        val list = if (shuffle) tracks.shuffled() else tracks
+        val initial = startTrack ?: list.first()
+        playTrack(initial, list)
+    }
+
+    fun playPlaylist(playlist: zen.kana.app.data.playlist.Playlist, startTrack: Track? = null, shuffle: Boolean = false) {
+        if (playlist.tracks.isEmpty()) return
+        val list = if (shuffle) playlist.tracks.shuffled() else playlist.tracks
+        val initialTrack = startTrack ?: list.first()
+        playTrack(initialTrack, list)
+    }
+
+    val lyricsRepository = zen.kana.app.data.lyrics.LyricsRepository(getApplication())
+
+    private val _currentLyrics = MutableStateFlow<zen.kana.app.data.lyrics.LyricsData?>(null)
+    val currentLyrics = _currentLyrics.asStateFlow()
+
+    private val _isLoadingLyrics = MutableStateFlow(false)
+    val isLoadingLyrics = _isLoadingLyrics.asStateFlow()
+
+    private var sleepTimerJob: Job? = null
+    private val _sleepTimerMinutes = MutableStateFlow<Int?>(null)
+    val sleepTimerMinutes: StateFlow<Int?> = _sleepTimerMinutes.asStateFlow()
+
+    private val _sleepTimerEndOfTrack = MutableStateFlow(false)
+    val sleepTimerEndOfTrack: StateFlow<Boolean> = _sleepTimerEndOfTrack.asStateFlow()
+
+    fun setSleepTimer(minutes: Int?, pauseAtEndOfTrack: Boolean = false) {
+        sleepTimerJob?.cancel()
+        _sleepTimerEndOfTrack.value = pauseAtEndOfTrack
+        queueManager.sleepTimerEndOfTrack = pauseAtEndOfTrack
+        if (pauseAtEndOfTrack || minutes == null || minutes <= 0) {
+            _sleepTimerMinutes.value = null
+            return
+        }
+        _sleepTimerMinutes.value = minutes
+        sleepTimerJob = viewModelScope.launch {
+            var remaining = minutes
+            var consecutivePausedTicks = 0
+            while (remaining > 0) {
+                delay(60_000L)
+                /* A brief manual pause must not silently kill the timer. Only two*/
+                /* consecutive paused ticks (2 minutes) release it, and a resume*/
+                /* within that grace period resets the counter.*/
+                if (mediaController?.isPlaying == false) {
+                    consecutivePausedTicks += 1
+                    if (consecutivePausedTicks >= 2) {
+                        _sleepTimerMinutes.value = null
+                        return@launch
+                    }
+                    continue
+                }
+                consecutivePausedTicks = 0
+                remaining -= 1
+                if (remaining > 0) {
+                    _sleepTimerMinutes.value = remaining
+                } else {
+                    _sleepTimerMinutes.value = null
+                    _sleepTimerEndOfTrack.value = false
+                    queueManager.sleepTimerEndOfTrack = false
+                    mediaController?.pause()
+                    _isPlaying.value = false
+                }
+            }
+        }
+    }
+
+    fun cancelSleepTimer() {
+        sleepTimerJob?.cancel()
+        sleepTimerJob = null
+        _sleepTimerMinutes.value = null
+        _sleepTimerEndOfTrack.value = false
+        queueManager.sleepTimerEndOfTrack = false
+    }
+
+    val queueState: StateFlow<List<Track>> = queueManager.queueState
+
+    /** Observable queue position — drives the FullPlayerSheet artwork pager sync. */
+    val queueIndexState: StateFlow<Int> = queueManager.currentIndex
+
+    /* TODO(UI lane): prefer observing queueManager.currentIndex (StateFlow<Int>) over polling this.*/
+    fun getCurrentQueueIndex(): Int = queueManager.currentIndex.value
+
+    /* LANE-B: uses the existing `queueIndexState` (lane A) for reactive queue index reads.*/
+
+    fun addToQueue(track: Track) {
+        queueManager.addToQueue(track)
+    }
+
+    fun removeFromQueue(index: Int): Boolean {
+        val wasCurrent = index == queueManager.currentIndex.value
+        val removed = queueManager.removeFromQueue(index)
+        if (removed && wasCurrent) {
+            if (queueManager.currentTrack.value != null) {
+                triggerServicePlayCurrent()
+            } else {
+                mediaController?.stop()
+                mediaController?.clearMediaItems()
+            }
+        }
+        return removed
+    }
+
+    fun moveQueueItem(fromIndex: Int, toIndex: Int): Boolean = queueManager.moveQueueItem(fromIndex, toIndex)
+
+    /* LANE-B: undo support for swipe-remove in QueueBottomSheet. Composes existing*/
+    /* queueManager APIs (addToQueue appends at the end, then moveQueueItem relocates*/
+    /* and remaps currentIndex) — PlayerQueueManager itself is outside this lane's scope.*/
+    /* Restores at the original queue slot so "UNDO" returns the exact previous order.*/
+    fun restoreQueueItem(index: Int, track: Track): Boolean {
+        queueManager.addToQueue(track)
+        val appendedIndex = queueManager.queueState.value.size - 1
+        if (appendedIndex < 0) return false
+        /* Clamp to the valid range so an index captured before other removals*/
+        /* lands at the queue tail instead of being silently rejected (which*/
+        /* would leave the restored track at the very end).*/
+        val targetIndex = index.coerceIn(0, appendedIndex)
+        if (targetIndex == appendedIndex) return true
+        return queueManager.moveQueueItem(appendedIndex, targetIndex)
+    }
+
+    fun clearUpcomingQueue() {
+        queueManager.clearUpcomingQueue()
+    }
+
+    private var progressJob: Job? = null
+    /** Waktu tick terakhir untuk akumulasi statistik mendengarkan. */
+    private var lastListenTickAt = 0L
+    private var suggestJob: Job? = null
+    private var lyricsJob: Job? = null
+    private var searchJob: Job? = null
+    private var genreJob: Job? = null
+    private var radioJob: Job? = null
+    private var browseDetailsJob: Job? = null
+    private var commentsJob: Job? = null
+    private var lastCommentsVideoId: String? = null
+    private var hasPendingServicePlay = false
+    private var lastLyricsLoadedForId: String? = null
+
+    private val mediaActionReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                PlaybackService.ACTION_NEXT -> skipNext(userInitiated = true)
+                PlaybackService.ACTION_PREV -> skipPrevious()
+                PlaybackService.ACTION_PLAYBACK_STALLED -> releaseLoadingTrack()
+                WIDGET_FAVORITES_CHANGED -> reloadFavoritesFromPrefs()
+            }
+        }
+    }
+
+    private fun reloadFavoritesFromPrefs() {
+        val latest = loadStoredFavorites()
+        _favorites.value = latest
+        val current = _currentTrack.value
+        if (current != null) {
+            val favorite = latest.any { it.id == current.id }
+            if (current.isFavorite != favorite) {
+                val updated = current.copy(isFavorite = favorite)
+                _currentTrack.value = updated
+                queueManager.updateCurrentTrack(updated)
+            }
+        }
+    }
+
+    private fun hasActiveWidgets(): Boolean {
+        return runCatching {
+            val app = getApplication<Application>()
+            val mgr = android.appwidget.AppWidgetManager.getInstance(app)
+            val compactIds = mgr.getAppWidgetIds(ComponentName(app, zen.kana.app.widget.KanaCompactWidgetProvider::class.java))
+            val squareIds = mgr.getAppWidgetIds(ComponentName(app, zen.kana.app.widget.KanaSquareWidgetProvider::class.java))
+            compactIds.isNotEmpty() || squareIds.isNotEmpty()
+        }.getOrDefault(true)
+    }
+
+    private val widgetPersistInFlight = AtomicBoolean(false)
+
+    private fun syncWidgetState() {
+        val controller = mediaController ?: return
+        if (!hasActiveWidgets()) return
+        /* Snapshot player state on the main thread (media3 objects are main-only),*/
+        /* then serialize + write prefs off the main thread. Throttled so overlapping*/
+        /* player callbacks don't queue duplicate JSON parse/persist work.*/
+        if (!widgetPersistInFlight.compareAndSet(false, true)) return
+        val item = controller.currentMediaItem
+        val metadata = item?.mediaMetadata
+        val track = if (item != null && metadata != null) {
+            Track(
+                id = item.mediaId,
+                url = metadata.extras?.getString(WIDGET_SOURCE_URL_KEY)
+                    ?: item.localConfiguration?.uri?.toString().orEmpty(),
+                title = metadata.title?.toString().orEmpty(),
+                artist = metadata.artist?.toString().orEmpty(),
+                thumbnailUrl = metadata.artworkUri?.toString().orEmpty(),
+                durationSeconds = controller.duration.takeIf { it > 0 }?.div(1000L) ?: 0L,
+                isFavorite = _favorites.value.any { it.id == item.mediaId }
+            )
+        } else null
+        val playing = controller.playWhenReady
+        val position = controller.currentPosition.coerceAtLeast(0L)
+        val duration = controller.duration.coerceAtLeast(0L)
+        val repeatMode = queueManager.repeatMode.value
+        val appContext = getApplication<Application>().applicationContext
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                val prefs = appContext.getSharedPreferences("kana_widget_state", Context.MODE_PRIVATE)
+                if (track != null) {
+                    val obj = JSONObject().apply {
+                        put("id", track.id)
+                        put("url", track.url)
+                        put("title", track.title)
+                        put("artist", track.artist)
+                        put("thumbnailUrl", track.thumbnailUrl)
+                        put("durationSeconds", track.durationSeconds)
+                        put("isFavorite", track.isFavorite)
+                    }
+                    prefs.edit().putString("track", obj.toString()).apply()
+                }
+                prefs.edit().putBoolean("playing", playing)
+                    .putLong("position", position)
+                    .putLong("duration", duration)
+                    .putInt("repeat_mode", repeatMode)
+                    .apply()
+                updateKanaWidgets(appContext)
+            } catch (e: Exception) {
+                Log.e("KanaVM", "Widget persist error: ${e.message}")
+            } finally {
+                widgetPersistInFlight.set(false)
+            }
+        }
+    }
+
+    fun retranslateActiveLyrics(
+        sourceLyrics: zen.kana.app.data.lyrics.LyricsData? = _currentLyrics.value,
+        targetLang: zen.kana.app.data.settings.LyricsLanguage = settingsManager.lyricsLanguage.value
+    ) {
+        val data = sourceLyrics ?: return
+        val trackId = data.trackId
+        lyricsJob?.cancel()
+        lyricsJob = viewModelScope.launch(Dispatchers.IO) {
+            _isLoadingLyrics.value = true
+            try {
+                val translated = lyricsRepository.translateLyrics(data, targetLang)
+                if (_currentTrack.value?.id == trackId) {
+                    _currentLyrics.value = translated
+                }
+            } catch (e: Exception) {
+                Log.e("KanaVM", "Retranslate lyrics error: ${e.message}")
+            } finally {
+                _isLoadingLyrics.value = false
+            }
+        }
+    }
+
+    private fun triggerLyricsAndRadioForTrack(track: Track) {
+        if (lastLyricsLoadedForId == track.id) return
+        lastLyricsLoadedForId = track.id
+
+        lyricsJob?.cancel()
+        lyricsJob = viewModelScope.launch(Dispatchers.IO) {
+            _isLoadingLyrics.value = true
+            _currentLyrics.value = null
+            try {
+                val data = lyricsRepository.getLyrics(
+                    trackId = track.id,
+                    title = track.title,
+                    artist = track.artist,
+                    durationSeconds = track.durationSeconds,
+                    autoTranslate = false
+                )
+                _currentLyrics.value = data
+
+                if (data != null && data.lines.isNotEmpty() && settingsManager.autoTranslate.value) {
+                    val translated = lyricsRepository.translateLyrics(data, settingsManager.lyricsLanguage.value)
+                    if (_currentTrack.value?.id == track.id) {
+                        _currentLyrics.value = translated
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e("KanaVM", "Lyrics load error: ${e.message}")
+            } finally {
+                _isLoadingLyrics.value = false
+            }
+        }
+
+        radioJob?.cancel()
+        radioJob = viewModelScope.launch(Dispatchers.IO) {
+            try {
+                delay(1800L)
+                if (_currentTrack.value?.id != track.id) return@launch
+                val radioTracks = repository.getRadioTracks(track.id)
+                if (_currentTrack.value?.id != track.id) return@launch
+                /* Related tracks are UI-only now. Queue replenishment (autoplay)*/
+                /* has a single owner: PlaybackService, so two delayed jobs can no*/
+                /* longer append the same radio set twice from stale snapshots.*/
+                if (radioTracks.isNotEmpty()) {
+                    _relatedTracks.value = radioTracks
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.d("KanaVM", "Automix radio fetch: ${e.message}")
+            }
+        }
+    }
+
+    init {
+        initializeMediaController()
+        loadTrending()
+
+        viewModelScope.launch {
+            queueManager.currentTrack.collect { trk ->
+                if (trk == null && queueManager.queueState.value.isEmpty()) {
+                    _currentTrack.value = null
+                } else if (trk != null) {
+                    val isFav = _favorites.value.any { it.id == trk.id }
+                    val syncedTrk = if (trk.isFavorite != isFav) trk.copy(isFavorite = isFav) else trk
+                    if (_currentTrack.value == syncedTrk) return@collect
+                    val changedId = _currentTrack.value?.id != syncedTrk.id
+                    _currentTrack.value = syncedTrk
+                    if (changedId) {
+                        triggerLyricsAndRadioForTrack(syncedTrk)
+                    }
+                }
+            }
+        }
+        fun accountIdentityKey(acc: zen.kana.app.data.auth.UserAccount?): String? {
+            if (acc == null) return null
+            return "${acc.email}|${acc.authUser}|${acc.pageId}"
+        }
+        var lastAccountKey = accountIdentityKey(zen.kana.app.data.auth.AuthManager.getInstance().authState.value)
+        viewModelScope.launch {
+            authState.collect { account ->
+                val curKey = accountIdentityKey(account)
+                if (account != null && curKey != lastAccountKey) {
+                    lastAccountKey = curKey
+                    repository.invalidateHomeCache()
+                    loadTrending()
+                    syncLikedSongs()
+                } else if (account == null && lastAccountKey != null) {
+                    lastAccountKey = null
+                    repository.invalidateHomeCache()
+                    loadTrending()
+                }
+            }
+        }
+        var lastObservedAppLang = settingsManager.language.value
+        viewModelScope.launch {
+            settingsManager.language.collect { newLang ->
+                if (newLang != lastObservedAppLang) {
+                    lastObservedAppLang = newLang
+                    repository.invalidateHomeCache()
+                    loadTrending()
+                }
+            }
+        }
+        var lastObservedLyricsLang = settingsManager.lyricsLanguage.value
+        viewModelScope.launch {
+            settingsManager.lyricsLanguage.collect { newTargetLang ->
+                if (newTargetLang != lastObservedLyricsLang) {
+                    lastObservedLyricsLang = newTargetLang
+                    val existingLyrics = _currentLyrics.value
+                    val activeTrk = _currentTrack.value
+                    if (existingLyrics != null && activeTrk != null && existingLyrics.trackId == activeTrk.id) {
+                        retranslateActiveLyrics(existingLyrics, newTargetLang)
+                    }
+                }
+            }
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val storedFavs = loadStoredFavorites()
+            if (storedFavs.isNotEmpty() && _favorites.value.isEmpty()) {
+                _favorites.value = storedFavs
+            }
+        }
+        try {
+            val filter = IntentFilter().apply {
+                addAction(PlaybackService.ACTION_NEXT)
+                addAction(PlaybackService.ACTION_PREV)
+                addAction(PlaybackService.ACTION_PLAYBACK_STALLED)
+                addAction(WIDGET_FAVORITES_CHANGED)
+            }
+            ContextCompat.registerReceiver(
+                getApplication(),
+                mediaActionReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+        } catch (_: Exception) {}
+    }
+
+    private fun initializeMediaController() {
+        val sessionToken = SessionToken(
+            getApplication(),
+            ComponentName(getApplication(), PlaybackService::class.java)
+        )
+        controllerFuture = MediaController.Builder(getApplication(), sessionToken).buildAsync()
+        controllerFuture?.addListener({
+            try {
+                mediaController = controllerFuture?.get()
+                val hadPending = hasPendingServicePlay
+                if (hadPending) {
+                    hasPendingServicePlay = false
+                    triggerServicePlayCurrent()
+                } else {
+                    syncCurrentTrackFromController()
+                }
+                mediaController?.addListener(object : Player.Listener {
+                    override fun onIsPlayingChanged(playing: Boolean) {
+                        _isPlaying.value = playing
+                        syncWidgetState()
+                        if (playing) {
+                            releaseLoadingTrack()
+                            startProgressTracking()
+                        } else {
+                            stopProgressTracking()
+                        }
+                    }
+
+                    override fun onPlaybackStateChanged(playbackState: Int) {
+                        syncWidgetState()
+                        when (playbackState) {
+                            Player.STATE_BUFFERING -> {
+                                _isLoadingTrack.value = true
+                                mediaController?.let { ctrl ->
+                                    val pos = ctrl.currentPosition.coerceAtLeast(0L)
+                                    anchorPosition = pos
+                                    anchorTimestamp = SystemClock.elapsedRealtime()
+                                    _playbackPosition.value = pos
+                                }
+                            }
+                            Player.STATE_READY -> {
+                                queueManager.recordPlaybackSuccess()
+                                releaseLoadingTrack()
+                                isSeeking = false
+                                mediaController?.let { controller ->
+                                    val pos = controller.currentPosition.coerceAtLeast(0L)
+                                    anchorPosition = pos
+                                    anchorTimestamp = SystemClock.elapsedRealtime()
+                                    lastGroundTruthSync = anchorTimestamp
+                                    _playbackPosition.value = pos
+                                    val d = controller.duration
+                                    if (d > 0) {
+                                        _duration.value = d
+                                        val currentLrc = _currentLyrics.value
+                                        val currentTrk = _currentTrack.value
+                                        if (currentTrk != null && (currentLrc == null || !currentLrc.isSynced)) {
+                                            val realDurSec = d / 1000L
+                                            if (realDurSec > 0 && realDurSec != currentTrk.durationSeconds) {
+                                                lyricsJob?.cancel()
+                                                lyricsJob = viewModelScope.launch(Dispatchers.IO) {
+                                                    try {
+                                                        _isLoadingLyrics.value = true
+                                                        val refreshed = lyricsRepository.getLyrics(
+                                                            trackId = currentTrk.id,
+                                                            title = currentTrk.title,
+                                                            artist = currentTrk.artist,
+                                                            durationSeconds = realDurSec,
+                                                            autoTranslate = settingsManager.autoTranslate.value
+                                                        )
+                                                        if (refreshed != null && refreshed.isSynced && _currentTrack.value?.id == currentTrk.id) {
+                                                            _currentLyrics.value = refreshed
+                                                        }
+                                                    } catch (e: Exception) {
+                                                        Log.e("KanaVM", "Lyrics duration resync error: ${e.message}")
+                                                    } finally {
+                                                        _isLoadingLyrics.value = false
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            Player.STATE_ENDED -> {
+                                releaseLoadingTrack()
+                                if (_sleepTimerEndOfTrack.value) {
+                                    _sleepTimerEndOfTrack.value = false
+                                    mediaController?.pause()
+                                    _isPlaying.value = false
+                                }
+                            }
+                            Player.STATE_IDLE -> {
+                                releaseLoadingTrack()
+                            }
+                        }
+                    }
+
+                    override fun onPositionDiscontinuity(
+                        oldPosition: Player.PositionInfo,
+                        newPosition: Player.PositionInfo,
+                        reason: Int
+                    ) {
+                        if (reason == Player.DISCONTINUITY_REASON_SEEK) {
+                            isSeeking = false
+                            mediaController?.let { ctrl ->
+                                val pos = ctrl.currentPosition.coerceAtLeast(0L)
+                                anchorPosition = pos
+                                val now = SystemClock.elapsedRealtime()
+                                anchorTimestamp = now
+                                lastGroundTruthSync = now
+                                _playbackPosition.value = pos
+                            }
+                        }
+                    }
+
+                    override fun onPlayerError(error: PlaybackException) {
+                        Log.e("KanaMusicViewModel", "Observed player error: ${error.message}", error)
+                        releaseLoadingTrack()
+                        _isPlaying.value = false
+                    }
+
+                    override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                        val incomingId = mediaItem?.mediaId
+                        val isMetadataRefreshForSameTrack = !incomingId.isNullOrBlank() &&
+                            incomingId == _currentTrack.value?.id &&
+                            reason == Player.MEDIA_ITEM_TRANSITION_REASON_PLAYLIST_CHANGED
+                        if (!isMetadataRefreshForSameTrack) {
+                            anchorPosition = 0L
+                            val now = SystemClock.elapsedRealtime()
+                            anchorTimestamp = now
+                            lastGroundTruthSync = now
+                            _playbackPosition.value = 0L
+                        }
+                        syncCurrentTrackFromController()
+                        syncWidgetState()
+                    }
+                })
+            } catch (e: Exception) {
+                e.printStackTrace()
+            }
+        }, MoreExecutors.directExecutor())
+    }
+
+    private fun syncCurrentTrackFromController() {
+        val controller = mediaController ?: return
+        val item = controller.currentMediaItem ?: return
+        val metadata = item.mediaMetadata
+        val favorite = _favorites.value.any { it.id == item.mediaId }
+        val existing = _currentTrack.value
+
+        if (existing != null && existing.id == item.mediaId) {
+            if (existing.isFavorite != favorite) {
+                val updated = existing.copy(isFavorite = favorite)
+                _currentTrack.value = updated
+                queueManager.updateCurrentTrack(updated)
+            }
+            return
+        }
+        if (item.mediaId.isBlank() && metadata.title.isNullOrBlank()) return
+
+        val resolved = Track(
+            id = item.mediaId,
+            url = metadata.extras?.getString(WIDGET_SOURCE_URL_KEY)
+                ?: item.localConfiguration?.uri?.toString().orEmpty(),
+            title = metadata.title?.toString().orEmpty(),
+            artist = metadata.artist?.toString().orEmpty(),
+            thumbnailUrl = metadata.artworkUri?.toString().orEmpty(),
+            durationSeconds = controller.duration.takeIf { it > 0 }?.div(1000L) ?: 0L,
+            isFavorite = favorite
+        )
+        _currentTrack.value = resolved
+        if (queueManager.queueState.value.isEmpty()) {
+            queueManager.playTrack(resolved, listOf(resolved))
+        } else {
+            queueManager.updateCurrentTrack(resolved)
+        }
+        triggerLyricsAndRadioForTrack(resolved)
+        _isPlaying.value = controller.isPlaying
+        _duration.value = when {
+            controller.duration > 0 -> controller.duration
+            resolved.durationSeconds > 0 -> resolved.durationSeconds * 1000L
+            else -> 0L
+        }
+        _playbackPosition.value = controller.currentPosition.coerceAtLeast(0)
+        anchorPosition = _playbackPosition.value
+        val now = SystemClock.elapsedRealtime()
+        anchorTimestamp = now
+        lastGroundTruthSync = now
+        if (controller.isPlaying) startProgressTracking()
+    }
+
+    private var anchorPosition = 0L
+    private var anchorTimestamp = 0L
+    private var lastGroundTruthSync = 0L
+    private var lastWidgetSync = 0L
+    private var isSeeking = false
+    private var lastSeekTimestamp = 0L
+
+    private fun startProgressTracking() {
+        progressJob?.cancel()
+        val controller = mediaController
+        val initialPos = controller?.currentPosition?.coerceAtLeast(0L) ?: _playbackPosition.value
+        anchorPosition = initialPos
+        anchorTimestamp = SystemClock.elapsedRealtime()
+        lastGroundTruthSync = anchorTimestamp
+        lastListenTickAt = anchorTimestamp
+        _playbackPosition.value = initialPos
+
+        progressJob = viewModelScope.launch {
+            while (true) {
+                val now = SystemClock.elapsedRealtime()
+
+                if (isSeeking && (now - lastSeekTimestamp >= 1200L)) {
+                    isSeeking = false
+                }
+
+                if (!isSeeking && (now - lastGroundTruthSync >= 500L)) {
+                    mediaController?.let { ctrl ->
+                        val actualPos = ctrl.currentPosition.coerceAtLeast(0L)
+                        _bufferedPosition.value = ctrl.bufferedPosition.coerceAtLeast(0L)
+                        val realDuration = ctrl.duration
+                        if (realDuration > 0) {
+                            _duration.value = realDuration
+                        }
+                        anchorPosition = actualPos
+                        anchorTimestamp = now
+                        lastGroundTruthSync = now
+                    }
+                }
+
+                if (!isSeeking) {
+                    val ctrl = mediaController
+                    val isBuffering = ctrl?.playbackState == Player.STATE_BUFFERING || _isLoadingTrack.value
+                    val isPlayingNow = _isPlaying.value && (ctrl?.isPlaying == true) && !isBuffering
+
+                    val pos = if (isPlayingNow) {
+                        val elapsed = now - anchorTimestamp
+                        val dur = _duration.value
+                        val calcPos = if (dur > 0) (anchorPosition + elapsed).coerceAtMost(dur)
+                        else anchorPosition + elapsed
+
+                        val currentPos = _playbackPosition.value
+                        if (currentPos > 0 && calcPos < currentPos) {
+                            currentPos
+                        } else {
+                            calcPos
+                        }
+                    } else {
+                        if (isBuffering) {
+                            anchorTimestamp = now
+                        }
+                        anchorPosition
+                    }
+                    _playbackPosition.value = pos.coerceAtLeast(0L)
+
+                    /* Statistik mendengarkan: akumulasi waktu nyata saat playing
+                       (tiap tick 250ms/1000ms), disimpan per lagu dan per hari. */
+                    if (isPlayingNow) {
+                        val listened = (now - lastListenTickAt).coerceIn(0L, 2000L)
+                        if (listened > 0L) {
+                            val currentId = _currentTrack.value?.id
+                            if (currentId != null) {
+                                historyStore.addListeningTime(currentId, listened)
+                                historyStore.addDailyListeningTime(listened)
+                            }
+                        }
+                    }
+                    lastListenTickAt = now
+                }
+
+                if (_isPlaying.value && (now - lastWidgetSync >= 5000L)) {
+                    lastWidgetSync = now
+                    syncWidgetState()
+                }
+
+                /* Collapsed player polls at 1s (only the progress-bar leaf reads the*/
+                /* State); expanded keeps 250ms for scrubber + live lyrics smoothness.*/
+                delay(if (_isPlayerExpanded.value) 250L else 1000L)
+            }
+        }
+    }
+
+    private fun stopProgressTracking() {
+        progressJob?.cancel()
+        mediaController?.let { ctrl ->
+            val pos = ctrl.currentPosition.coerceAtLeast(0L)
+            anchorPosition = pos
+            anchorTimestamp = SystemClock.elapsedRealtime()
+            _playbackPosition.value = pos
+        }
+    }
+
+    private var homeRefreshCycle = 0
+    private var trendingJob: Job? = null
+    private var lastHomeLoadedAtMs: Long = 0L
+
+    /* Deterministic-but-unique shuffle seed for one home refresh. It is built*/
+    /* once per refresh in the VM (never inside a composable), so the grid*/
+    /* stays stable across recompositions yet differs on every refresh.*/
+    private fun buildHomeRefreshToken(): Long {
+        homeRefreshCycle = (homeRefreshCycle + 1) % 1_000_000
+        return (homeRefreshCycle.toLong() * 1_000_003L) xor
+            (System.currentTimeMillis() and 0x7FFFFFFFL)
+    }
+
+    private fun <T> rotateListBy(items: List<T>, offset: Int): List<T> {
+        if (items.size <= 1) return items
+        val shift = ((offset % items.size) + items.size) % items.size
+        if (shift == 0) return items
+        return items.drop(shift) + items.take(shift)
+    }
+
+    private fun selectRotatingHomeSeed(fallbackPool: List<Track>): Track? {
+        val candidates = ArrayList<Track>()
+        val seen = HashSet<String>()
+        for (t in (recentlyPlayed.value.take(10) + _favorites.value.take(12) + fallbackPool.take(12))) {
+            if (!t.isCollection && !t.isArtistProfile && t.id.isNotBlank() && seen.add(t.id)) {
+                candidates.add(t)
+            }
+        }
+        if (candidates.isEmpty()) return null
+        return candidates[homeRefreshCycle % candidates.size]
+    }
+
+    private fun personalizeHomeShelves(
+        shelves: List<HomeSection>,
+        rotateTop: Boolean,
+        freshQuickPickTracks: List<Track> = emptyList(),
+        seedTrack: Track? = null,
+        refreshToken: Long = 0L
+    ): List<HomeSection> {
+        if (shelves.isEmpty() && freshQuickPickTracks.isEmpty()) return shelves
+        val cycle = homeRefreshCycle
+        val recents = recentlyPlayed.value
+        val favs = _favorites.value
+        val activeNow = _currentTrack.value
+
+        val dedupedServer = shelves.distinctBy { it.title.trim().lowercase() }
+        val allServerSongs = dedupedServer.flatMap { it.tracks }
+            .filter { !it.isCollection && !it.isArtistProfile && it.id.isNotBlank() }
+            .distinctBy { it.id }
+        val allServerCollections = dedupedServer.flatMap { it.tracks }
+            .filter { (it.isCollection || it.isArtistProfile) && it.id.isNotBlank() }
+            .distinctBy { it.id }
+
+        /* 1. Dynamic Speed Dial (3x3 Multi-Page Grid, up to 27 items / 3 pages) */
+        val serverSpeedDial = dedupedServer.firstOrNull {
+            it.layoutType == zen.kana.app.data.model.HomeSectionType.SPEED_DIAL ||
+                "speed dial" in it.title.lowercase()
+        }
+        /* Server shelf order is authoritative: YTM itself swaps the dial*/
+        /* contents on every feed refresh, so whatever the server sends is the*/
+        /* freshest page. Local signals only top the pool up when the shelf is*/
+        /* missing or too small to fill three pages of nine tiles.*/
+        val speedSeen = HashSet<String>()
+        val serverSpeedOrdered = ArrayList<Track>()
+        for (item in serverSpeedDial?.tracks.orEmpty()) {
+            if (item.id.isNotBlank() && speedSeen.add(item.id) &&
+                serverSpeedOrdered.size < SPEED_DIAL_SLOTS
+            ) {
+                serverSpeedOrdered.add(item)
+            }
+        }
+        val speedFallback = ArrayList<Track>()
+        if (serverSpeedOrdered.size < SPEED_DIAL_SLOTS) {
+            val missingSlots = SPEED_DIAL_SLOTS - serverSpeedOrdered.size
+            for (item in (listOfNotNull(activeNow) + recents + favs +
+                allServerCollections.take(9) + allServerSongs.take(18))) {
+                if (item.id.isNotBlank() && speedSeen.add(item.id)) {
+                    speedFallback.add(item)
+                    if (speedFallback.size >= missingSlots) break
+                }
+            }
+        }
+        /* One Random seeded from the refresh token drives every speed-dial*/
+        /* decision for this build. It is created once here (never inside a*/
+        /* composable), so recomposition reuses the same order while the next*/
+        /* pull-to-refresh gets a different token and therefore a new layout.*/
+        val speedSeed = refreshToken
+        val speedRotate = speedSeed != 0L
+        val speedRandom = kotlin.random.Random(speedSeed)
+        if (speedRotate && speedFallback.size > 1) {
+            speedFallback.shuffle(speedRandom)
+        }
+        /* No pinned anchor any more: the currently playing track and recents*/
+        /* are ordinary pool members (the grid still badges the playing tile).*/
+        val speedPool = serverSpeedOrdered + speedFallback
+        /* The whole pool is rotated by one seeded offset per refresh. A cyclic*/
+        /* shift keeps the server's own relative ordering intact while moving a*/
+        /* different slice into the first page on every pull-to-refresh.*/
+        val rotatedSpeedPool = if (speedRotate && speedPool.size > 1) {
+            rotateListBy(speedPool, speedRandom.nextInt(speedPool.size))
+        } else speedPool
+        val finalSpeedDialTracks = rotatedSpeedPool
+            .distinctBy { it.id }
+            .take(SPEED_DIAL_SLOTS)
+        val speedDialSection = if (finalSpeedDialTracks.size >= 6) {
+            val accountName = authState.value?.name?.takeIf { it.isNotBlank() }
+            HomeSection(
+                title = serverSpeedDial?.title ?: "Speed dial",
+                subtitle = serverSpeedDial?.subtitle?.takeIf { it.isNotBlank() }
+                    ?: accountName?.uppercase().orEmpty(),
+                tracks = finalSpeedDialTracks,
+                layoutType = zen.kana.app.data.model.HomeSectionType.SPEED_DIAL,
+                headerAvatarUrl = authState.value?.avatarUrl?.takeIf { it.isNotBlank() }
+            )
+        } else null
+
+        /* 2. Dynamic Quick Picks (Re-seeded via Automix Radio + Rotated Server Songs) */
+        val serverQuickPicks = dedupedServer.firstOrNull {
+            "quick picks" in it.title.lowercase() ||
+                "pilihan cepat" in it.title.lowercase() ||
+                it.layoutType == zen.kana.app.data.model.HomeSectionType.COMPACT_COLUMNS
+        }
+        val rotatedServerQp = rotateListBy(
+            serverQuickPicks?.tracks?.filter { !it.isCollection && !it.isArtistProfile }.orEmpty(),
+            cycle * 4
+        )
+        val mergedQuickPicks = ArrayList<Track>()
+        val qpSeen = HashSet<String>()
+        val interleavedQp = ArrayList<Track>()
+        val maxQpLen = maxOf(freshQuickPickTracks.size, rotatedServerQp.size)
+        for (i in 0 until maxQpLen) {
+            if (i < freshQuickPickTracks.size) interleavedQp.add(freshQuickPickTracks[i])
+            if (i < rotatedServerQp.size) interleavedQp.add(rotatedServerQp[i])
+        }
+        for (t in (interleavedQp + rotateListBy(allServerSongs, cycle * 5))) {
+            if (t.id.isNotBlank() && qpSeen.add(t.id)) {
+                mergedQuickPicks.add(t)
+                if (mergedQuickPicks.size >= 20) break
+            }
+        }
+        val qpStrapline = if (seedTrack != null && (cycle % 2 == 1 || freshQuickPickTracks.isNotEmpty())) {
+            "START RADIO BASED ON ${seedTrack.title.uppercase()}"
+        } else {
+            "START RADIO FROM A SONG"
+        }
+        val quickPicksSection = if (mergedQuickPicks.isNotEmpty()) {
+            HomeSection(
+                title = serverQuickPicks?.title ?: "Quick picks",
+                subtitle = qpStrapline,
+                tracks = mergedQuickPicks,
+                layoutType = zen.kana.app.data.model.HomeSectionType.COMPACT_COLUMNS
+            )
+        } else null
+
+        /* 3. Dynamic Listen Again Shelf */
+        val serverListenAgain = dedupedServer.firstOrNull {
+            "listen again" in it.title.lowercase() || "dengarkan lagi" in it.title.lowercase()
+        }
+        val listenAgainPool = (rotateListBy(recents, cycle * 2) +
+            serverListenAgain?.tracks.orEmpty() +
+            rotateListBy(favs, cycle * 3))
+            .distinctBy { it.id }
+            .take(14)
+        val listenAgainSection = if (listenAgainPool.size >= 4) {
+            HomeSection(
+                title = serverListenAgain?.title ?: "Listen again",
+                subtitle = serverListenAgain?.subtitle?.takeIf { it.isNotBlank() } ?: "FROM YOUR RECENT SESSIONS",
+                tracks = listenAgainPool,
+                layoutType = zen.kana.app.data.model.HomeSectionType.SQUARE_CAROUSEL
+            )
+        } else null
+
+        /* 4. Dynamic Forgotten Favorites Shelf */
+        val recentTopIds = recents.take(3).mapTo(HashSet()) { it.id }
+        val serverForgotten = dedupedServer.firstOrNull {
+            "forgotten" in it.title.lowercase()
+        }
+        val forgottenPool = (rotateListBy(favs.filterNot { it.id in recentTopIds }, cycle * 3) +
+            rotateListBy(recents.drop(4), cycle * 2) +
+            serverForgotten?.tracks.orEmpty())
+            .distinctBy { it.id }
+            .take(12)
+        val forgottenSection = if (forgottenPool.size >= 4) {
+            HomeSection(
+                title = serverForgotten?.title ?: "Forgotten favorites",
+                subtitle = "REDISCOVER YOUR SOUND",
+                tracks = forgottenPool,
+                layoutType = zen.kana.app.data.model.HomeSectionType.WIDE_CARDS
+            )
+        } else null
+
+        /* 5. Dynamic Similar To [Artist] Shelf */
+        val artistSourceTracks = (recents + favs + allServerSongs)
+            .filter {
+                val clean = it.artist.substringBefore("•").substringBefore(",").trim()
+                clean.length >= 2 && !clean.equals("Unknown Artist", ignoreCase = true)
+            }
+        val distinctArtists = artistSourceTracks
+            .groupBy { it.artist.substringBefore("•").substringBefore(",").trim() }
+            .entries
+            .filter { it.key.isNotBlank() }
+            .toList()
+        val dynamicSimilarSection = if (distinctArtists.isNotEmpty()) {
+            val chosenEntry = distinctArtists[cycle % distinctArtists.size]
+            val artistName = chosenEntry.key
+            val artistTracks = chosenEntry.value
+            val avatarThumb = artistTracks.firstOrNull { it.thumbnailUrl.isNotBlank() }?.thumbnailUrl
+            val relatedForArtist = (artistTracks +
+                freshQuickPickTracks.filter { it.artist.contains(artistName, ignoreCase = true) } +
+                rotateListBy(freshQuickPickTracks.ifEmpty { allServerSongs }, cycle * 3))
+                .distinctBy { it.id }
+                .take(12)
+            if (relatedForArtist.size >= 4) {
+                HomeSection(
+                    title = artistName,
+                    subtitle = "SIMILAR TO",
+                    tracks = relatedForArtist,
+                    layoutType = zen.kana.app.data.model.HomeSectionType.SIMILAR_TO,
+                    headerAvatarUrl = avatarThumb
+                )
+            } else null
+        } else null
+
+        /* 6. Dynamic Time-of-Day Vibe Shelf */
+        val hour = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY)
+        val (timeTitle, timeSub) = when (hour) {
+            in 5..11 -> "Morning energize" to "FRESH START FOR TODAY"
+            in 12..16 -> "Afternoon focus" to "MIDDAY FLOW"
+            in 17..21 -> "Evening feel good" to "UNWIND & VIBE"
+            else -> "Late night chill" to "AFTER HOURS SESSIONS"
+        }
+        val timeTracks = rotateListBy(
+            (allServerSongs + freshQuickPickTracks + favs).distinctBy { it.id },
+            cycle * 7 + 3
+        ).take(12)
+        val timeSection = if (timeTracks.size >= 5) {
+            HomeSection(
+                title = timeTitle,
+                subtitle = timeSub,
+                tracks = timeTracks,
+                layoutType = zen.kana.app.data.model.HomeSectionType.SQUARE_CAROUSEL
+            )
+        } else null
+
+        /* 7. Remaining Server Shelves (Rotated & Internal Tracks Shifted on Refresh) */
+        val consumedTitles = setOfNotNull(
+            serverSpeedDial?.title?.lowercase(),
+            serverQuickPicks?.title?.lowercase(),
+            serverListenAgain?.title?.lowercase(),
+            serverForgotten?.title?.lowercase()
+        )
+        val remainingServerShelves = dedupedServer
+            .filterNot { it.title.trim().lowercase() in consumedTitles }
+            .mapIndexed { idx, sec ->
+                if (rotateTop && sec.tracks.size > 3) {
+                    sec.copy(tracks = rotateListBy(sec.tracks, cycle * 2 + idx + 1))
+                } else {
+                    sec
+                }
+            }
+        val rotatedServerTail = if (rotateTop && remainingServerShelves.size > 2) {
+            rotateListBy(remainingServerShelves, cycle)
+        } else {
+            remainingServerShelves
+        }
+
+        /* 8. Assemble Dynamic Living Feed (Alternates Top Anchor & Mid-Feed Rotation) */
+        val assembled = ArrayList<HomeSection>()
+        if (cycle % 2 == 0) {
+            if (speedDialSection != null) assembled.add(speedDialSection)
+            if (quickPicksSection != null) assembled.add(quickPicksSection)
+        } else {
+            if (quickPicksSection != null) assembled.add(quickPicksSection)
+            if (speedDialSection != null) assembled.add(speedDialSection)
+        }
+
+        val midDynamicPool = listOfNotNull(
+            listenAgainSection,
+            dynamicSimilarSection,
+            timeSection,
+            forgottenSection
+        )
+        val rotatedMidDynamic = rotateListBy(midDynamicPool, cycle)
+
+        val maxLen = maxOf(rotatedMidDynamic.size, rotatedServerTail.size)
+        for (i in 0 until maxLen) {
+            if (i < rotatedMidDynamic.size) assembled.add(rotatedMidDynamic[i])
+            if (i < rotatedServerTail.size) assembled.add(rotatedServerTail[i])
+        }
+
+        return assembled.distinctBy { "${it.layoutType}_${it.title.trim().lowercase()}" }
+    }
+
+    fun refreshHome() {
+        if (_isRefreshingHome.value) return
+        viewModelScope.launch {
+            _isRefreshingHome.value = true
+            try {
+                val token = buildHomeRefreshToken()
+                val ytmShelves = repository.getHomeShelves(forceRefresh = true)
+                val baseSongs = ytmShelves.flatMap { it.tracks }
+                val seed = selectRotatingHomeSeed(baseSongs)
+                val tuners = listOf("AUTOMIX_SETTING_NORMAL", "AUTOMIX_SETTING_DISCOVER", "AUTOMIX_SETTING_FAMILIAR")
+                val tuner = tuners[homeRefreshCycle % tuners.size]
+                val freshRadio = if (seed != null) {
+                    /* Radio only feeds Quick Picks enrichment; a pull-to-refresh*/
+                    /* may reuse the 30 min radio cache instead of firing another*/
+                    /* /next request on every swipe.*/
+                    repository.getRadioTracks(seed.id, tunerSetting = tuner, forceRefresh = false)
+                } else emptyList()
+
+                if (ytmShelves.isNotEmpty() || freshRadio.isNotEmpty()) {
+                    val personalized = personalizeHomeShelves(
+                        shelves = ytmShelves,
+                        rotateTop = true,
+                        freshQuickPickTracks = freshRadio,
+                        seedTrack = seed,
+                        refreshToken = token
+                    )
+                    _homeSections.value = personalized
+                    _trendingTracks.value = personalized.flatMap { it.tracks }.distinctBy { it.id }
+                } else {
+                    val fallback = repository.getTrendingTracks()
+                    if (fallback.isNotEmpty()) _trendingTracks.value = fallback
+                }
+            } finally {
+                _isRefreshingHome.value = false
+            }
+        }
+    }
+
+    fun loadTrending(force: Boolean = false) {
+        if (!force && trendingJob?.isActive == true) return
+        trendingJob?.cancel()
+        trendingJob = viewModelScope.launch {
+            _isLoadingTrending.value = true
+            try {
+                val ytmShelves = repository.getHomeShelves()
+                val baseSongs = ytmShelves.flatMap { it.tracks }
+                val seed = selectRotatingHomeSeed(baseSongs)
+                val initialPersonalized = withContext(Dispatchers.Default) {
+                    personalizeHomeShelves(
+                        shelves = ytmShelves,
+                        rotateTop = false,
+                        freshQuickPickTracks = emptyList(),
+                        seedTrack = seed
+                    )
+                }
+                if (initialPersonalized.isNotEmpty()) {
+                    _homeSections.value = initialPersonalized
+                }
+                val tracks = if (initialPersonalized.isNotEmpty()) {
+                    initialPersonalized.flatMap { it.tracks }.distinctBy { it.id }
+                } else {
+                    repository.getTrendingTracks()
+                }
+                if (tracks.isNotEmpty()) {
+                    _trendingTracks.value = tracks
+                }
+                lastHomeLoadedAtMs = System.currentTimeMillis()
+                _isLoadingTrending.value = false
+
+                if (seed != null) {
+                    launch(Dispatchers.IO) {
+                        try {
+                            val tuners = listOf("AUTOMIX_SETTING_NORMAL", "AUTOMIX_SETTING_DISCOVER", "AUTOMIX_SETTING_FAMILIAR")
+                            val freshRadio = repository.getRadioTracks(
+                                seed.id,
+                                tunerSetting = tuners[homeRefreshCycle % tuners.size],
+                                forceRefresh = false
+                            )
+                            if (freshRadio.isNotEmpty()) {
+                                val enriched = personalizeHomeShelves(
+                                    shelves = ytmShelves,
+                                    rotateTop = false,
+                                    freshQuickPickTracks = freshRadio,
+                                    seedTrack = seed
+                                )
+                                _homeSections.value = enriched
+                            }
+                        } catch (_: Exception) {}
+                    }
+                }
+
+                launch(Dispatchers.IO) {
+                    delay(2000)
+                    tracks.firstOrNull { it.browseId == null && it.playlistId == null }?.let {
+                        repository.getAudioStreamUrl(it.url, settingsManager.audioQuality.value)
+                    }
+                }
+            } finally {
+                _isLoadingTrending.value = false
+            }
+        }
+    }
+
+    private var activeSearchEcho: String? = null
+
+    fun loadSuggestions(query: String) {
+        suggestJob?.cancel()
+        searchJob?.cancel()
+        if (query.isBlank()) {
+            activeSearchEcho = null
+            _suggestions.value = emptyList()
+            _searchResults.value = emptyList()
+            _isSearching.value = false
+            return
+        }
+        /* Clear stale results and raise the spinner immediately so the previous*/
+        /* query's songs never linger under the new query and the empty state*/
+        /* does not flash before the debounce elapses.*/
+        activeSearchEcho = query
+        _searchResults.value = emptyList()
+        _isSearching.value = true
+        suggestJob = viewModelScope.launch {
+            delay(180)
+            val list = repository.getSuggestions(query)
+            if (activeSearchEcho == query) {
+                _suggestions.value = list
+            }
+        }
+        searchJob = viewModelScope.launch {
+            try {
+                delay(360)
+                val results = repository.searchTracks(query)
+                if (activeSearchEcho == query) {
+                    _searchResults.value = results
+                }
+            } finally {
+                if (activeSearchEcho == query) {
+                    _isSearching.value = false
+                }
+            }
+        }
+    }
+
+    fun search(query: String) {
+        suggestJob?.cancel()
+        searchJob?.cancel()
+        _suggestions.value = emptyList()
+        if (query.isBlank()) {
+            _searchResults.value = emptyList()
+            _isSearching.value = false
+            return
+        }
+        searchJob = viewModelScope.launch {
+            _isSearching.value = true
+            val results = repository.searchTracks(query)
+            _searchResults.value = results
+            _isSearching.value = false
+
+            launch(Dispatchers.IO) {
+                delay(1500)
+                results.take(2).forEach {
+                    repository.getAudioStreamUrl(it.url, settingsManager.audioQuality.value)
+                }
+            }
+        }
+    }
+
+    fun searchWithFilter(query: String, filterType: String) {
+        suggestJob?.cancel()
+        searchJob?.cancel()
+        _suggestions.value = emptyList()
+        if (query.isBlank()) {
+            _searchResults.value = emptyList()
+            _isSearching.value = false
+            return
+        }
+        searchJob = viewModelScope.launch {
+            _isSearching.value = true
+            val results = if (filterType == "All") {
+                repository.searchTracks(query)
+            } else {
+                repository.searchByCategoryFilter(query, filterType)
+            }
+            _searchResults.value = results
+            _isSearching.value = false
+        }
+    }
+
+    fun loadGenreTracks(genre: String) {
+        genreJob?.cancel()
+        if (genre.isBlank() || genre == "Semua") {
+            _genreTracks.value = emptyList()
+            _genreSections.value = emptyList()
+            _isLoadingGenre.value = false
+            return
+        }
+        /* Clear the previous genre/mood results up front so switching moods never*/
+        /* shows stale tracks under the new header while the fetch is in flight.*/
+        _genreTracks.value = emptyList()
+        _genreSections.value = emptyList()
+        _isLoadingGenre.value = true
+        genreJob = viewModelScope.launch {
+            _isLoadingGenre.value = true
+            try {
+                if (genre.startsWith("FEmusic_")) {
+                    val exploreShelves = repository.getExploreShelves(genre)
+                    _genreSections.value = exploreShelves.distinctBy { it.title.trim().lowercase() }
+                    val flat = exploreShelves.flatMap { it.tracks }
+                        .filter { !it.isCollection && !it.isArtistProfile }
+                        .distinctBy { it.id }
+                    _genreTracks.value = flat
+                    return@launch
+                }
+
+                val discoveredChips = repository.getDiscoveredMoodChips()
+                val matchedToken = discoveredChips.entries.firstOrNull { (k, _) ->
+                    k.equals(genre, ignoreCase = true) || k.contains(genre, ignoreCase = true) || genre.contains(k, ignoreCase = true)
+                }?.value
+
+                if (!matchedToken.isNullOrBlank()) {
+                    val moodShelves = repository.getHomeShelves(forceRefresh = true, filterParams = matchedToken)
+                    if (moodShelves.isNotEmpty()) {
+                        _genreSections.value = moodShelves.distinctBy { it.title.trim().lowercase() }
+                        _genreTracks.value = moodShelves.flatMap { it.tracks }
+                            .filter { !it.isCollection && !it.isArtistProfile }
+                            .distinctBy { it.id }
+                        return@launch
+                    }
+                }
+
+                _genreSections.value = emptyList()
+                val results = repository.searchTracks("$genre music")
+                val seed = results.firstOrNull()
+                val ytmRadio = if (seed != null) {
+                    repository.getRadioTracks(seed.id)
+                } else {
+                    emptyList()
+                }
+                val combined = ArrayList<Track>(results.size + ytmRadio.size)
+                for (t in (results.take(5) + ytmRadio + results.drop(5))) {
+                    if (combined.none { zen.kana.app.data.native.KanaNativeCore.isDuplicateOrVariantTrack(t, it) }) {
+                        combined.add(t)
+                    }
+                }
+                _genreTracks.value = combined
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e("KanaMusicViewModel", "Load genre tracks error: ${e.message}")
+                _genreTracks.value = emptyList()
+                _genreSections.value = emptyList()
+            } finally {
+                if (genreJob === coroutineContext[Job]) {
+                    _isLoadingGenre.value = false
+                }
+            }
+        }
+    }
+
+    fun openBrowseItemDetails(item: Track) {
+        browseDetailsJob?.cancel()
+        browseDetailsJob = viewModelScope.launch {
+            _isLoadingBrowseDetails.value = true
+            _activeBrowseDetails.value = PlaylistBrowseDetails(
+                title = item.title,
+                subtitle = item.artist,
+                thumbnailUrl = item.thumbnailUrl,
+                tracks = emptyList(),
+                browseId = item.browseId,
+                playlistId = item.playlistId
+            )
+            try {
+                val details = repository.getPlaylistBrowseDetails(
+                    browseId = item.browseId,
+                    playlistId = item.playlistId,
+                    fallbackTitle = item.title,
+                    fallbackSubtitle = item.artist,
+                    fallbackThumb = item.thumbnailUrl
+                )
+                _activeBrowseDetails.value = details
+            } catch (e: CancellationException) {
+                throw e
+            } finally {
+                if (browseDetailsJob === coroutineContext[Job]) {
+                    _isLoadingBrowseDetails.value = false
+                }
+            }
+        }
+    }
+
+    fun closeBrowseItemDetails() {
+        browseDetailsJob?.cancel()
+        browseDetailsJob = null
+        _activeBrowseDetails.value = null
+        _isLoadingBrowseDetails.value = false
+    }
+
+    fun saveBrowseDetailsAsPlaylist(details: PlaylistBrowseDetails) {
+        if (details.tracks.isEmpty()) return
+        val newPl = playlistManager.createPlaylist(details.title)
+        details.tracks.forEach { trk ->
+            playlistManager.addTrackToPlaylist(newPl.id, trk)
+        }
+        val remoteTarget = details.playlistId ?: details.browseId
+        if (!remoteTarget.isNullOrBlank()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                repository.saveRemotePlaylistToLibrary(remoteTarget, isSaved = true)
+            }
+        }
+    }
+
+    fun loadCommentsForCurrentTrack(videoId: String, force: Boolean = false) {
+        if (videoId.isBlank()) return
+        if (!force && lastCommentsVideoId == videoId && _trackComments.value.comments.isNotEmpty()) {
+            return
+        }
+        commentsJob?.cancel()
+        if (lastCommentsVideoId != videoId) {
+            lastCommentsVideoId = videoId
+            _trackComments.value = CommentsResult()
+        }
+        commentsJob = viewModelScope.launch {
+            _isLoadingComments.value = true
+            try {
+                val fetched = repository.getTrackComments(videoId)
+                if (lastCommentsVideoId == videoId) {
+                    if (fetched.comments.isNotEmpty() || _trackComments.value.comments.isEmpty()) {
+                        _trackComments.value = fetched
+                    }
+                }
+            } finally {
+                if (lastCommentsVideoId == videoId) {
+                    _isLoadingComments.value = false
+                }
+            }
+        }
+    }
+
+    fun postCommentOnCurrentTrack(commentText: String, onComplete: (Boolean) -> Unit = {}) {
+        val cur = _currentTrack.value ?: return
+        val text = commentText.trim()
+        if (text.isBlank() || _isPostingComment.value) return
+        viewModelScope.launch {
+            _isPostingComment.value = true
+            try {
+                val currentParams = _trackComments.value.createCommentParams
+                /* Optimistic: surface the comment immediately, roll back if the server rejects it.*/
+                val acc = authState.value
+                val newComment = YtmComment(
+                    id = "local_${System.currentTimeMillis()}",
+                    authorName = acc?.name?.ifBlank { "You" } ?: "You",
+                    authorAvatarUrl = acc?.avatarUrl.orEmpty(),
+                    publishedTimeText = "Just now",
+                    text = text,
+                    likeCountText = "0"
+                )
+                val before = _trackComments.value
+                _trackComments.value = before.copy(
+                    comments = listOf(newComment) + before.comments
+                )
+                val ok = repository.postTrackComment(cur.id, currentParams, text)
+                if (!ok) {
+                    val current = _trackComments.value
+                    _trackComments.value = current.copy(
+                        comments = current.comments.filterNot { it.id == newComment.id }
+                    )
+                }
+                onComplete(ok)
+            } finally {
+                _isPostingComment.value = false
+            }
+        }
+    }
+
+    fun playTrackFromSearch(track: Track) {
+        if (track.isCollection || track.isArtistProfile) {
+            openBrowseItemDetails(track)
+        } else {
+            playTrack(track, listOf(track))
+        }
+    }
+
+    fun previewTrackAt(track: Track, positionMs: Long) {
+        if (_currentTrack.value?.id != track.id) {
+            playTrackFromSearch(track)
+            viewModelScope.launch {
+                delay(900)
+                seekTo(positionMs)
+                if (!_isPlaying.value) togglePlayPause()
+            }
+        } else {
+            seekTo(positionMs)
+            if (!_isPlaying.value) togglePlayPause()
+        }
+    }
+
+    fun playHomeItem(item: Track, fallbackQueue: List<Track> = emptyList()) {
+        if (item.browseId.isNullOrBlank() && item.playlistId.isNullOrBlank()) {
+            val playableQueue = fallbackQueue.filter { it.browseId.isNullOrBlank() && it.playlistId.isNullOrBlank() }
+            playTrack(item, playableQueue.ifEmpty { listOf(item) })
+            return
+        }
+        viewModelScope.launch {
+            _isLoadingTrack.value = true
+            armLoadingTrackWatchdog()
+            val tracks = repository.getPlaylistOrBrowseTracks(item.browseId, item.playlistId)
+                .filter { !it.isCollection && !it.isArtistProfile }
+            if (tracks.isNotEmpty()) {
+                playTrack(tracks.first(), tracks)
+            } else {
+                releaseLoadingTrack()
+                openBrowseItemDetails(item)
+            }
+        }
+    }
+
+    fun playTrack(track: Track, newQueue: List<Track> = emptyList()) {
+        queueManager.playTrack(track, newQueue)
+        val active = queueManager.currentTrack.value ?: track
+        prepareUiForTrack(active)
+        triggerServicePlayCurrent()
+    }
+
+    fun playTrackAtIndex(index: Int) {
+        val targetTrack = queueManager.queueState.value.getOrNull(index) ?: return
+        queueManager.playTrackAtIndex(index)
+        prepareUiForTrack(targetTrack)
+        triggerServicePlayCurrent()
+    }
+
+    /**
+     * Import playlist Spotify (hasil scrape): cari tiap lagu ke katalog lalu
+     * putar sebagai antrean. Cocok yang ditemukan saja; yang tak ketemu dilewati.
+     */
+    fun importSpotifyQueries(playlistName: String?, queries: List<String>) {
+        if (queries.isEmpty()) return
+        viewModelScope.launch(Dispatchers.IO) {
+            val resolved = mutableListOf<Track>()
+            for (q in queries) {
+                try {
+                    val hit = repository.searchTracks(q).firstOrNull { it.id.isNotBlank() && !it.isCollection && !it.isArtistProfile }
+                    if (hit != null && resolved.none { it.id == hit.id }) resolved.add(hit)
+                } catch (_: Exception) {}
+            }
+            if (resolved.isEmpty()) return@launch
+            // Simpan sebagai Playlist baru di Library, lalu putar.
+            try {
+                val pm = zen.kana.app.data.playlist.PlaylistManager.getInstance(getApplication())
+                val created = pm.createPlaylist(
+                    (playlistName?.takeIf { it.isNotBlank() } ?: "Spotify Import") + " (Spotify)"
+                )
+                resolved.forEach { pm.addTrackToPlaylist(created.id, it) }
+            } catch (_: Exception) {}
+            withContext(Dispatchers.Main) {
+                playTrack(resolved.first(), resolved)
+            }
+        }
+    }
+
+    private fun prepareUiForTrack(track: Track) {
+        val isFav = _favorites.value.any { it.id == track.id }
+        val activeTrack = if (track.isFavorite != isFav) track.copy(isFavorite = isFav) else track
+        _currentTrack.value = activeTrack
+        _isLoadingTrack.value = true
+        armLoadingTrackWatchdog()
+        _playbackPosition.value = 0L
+        anchorPosition = 0L
+        val now = SystemClock.elapsedRealtime()
+        anchorTimestamp = now
+        lastGroundTruthSync = now
+        _duration.value = if (activeTrack.durationSeconds > 0) activeTrack.durationSeconds * 1000L else 0L
+        triggerLyricsAndRadioForTrack(activeTrack)
+    }
+
+    private fun triggerServicePlayCurrent() {
+        val controller = mediaController
+        if (controller != null) {
+            try {
+                val serviceIntent = Intent(getApplication(), PlaybackService::class.java)
+                getApplication<Application>().startService(serviceIntent)
+            } catch (_: Exception) {}
+            controller.sendCustomCommand(
+                androidx.media3.session.SessionCommand(PlaybackService.CUSTOM_ACTION_PLAY_CURRENT, Bundle.EMPTY),
+                Bundle.EMPTY
+            )
+        } else {
+            hasPendingServicePlay = true
+            try {
+                val serviceIntent = Intent(getApplication(), PlaybackService::class.java).apply {
+                    action = PlaybackService.ACTION_PLAY_CURRENT
+                }
+                getApplication<Application>().startService(serviceIntent)
+            } catch (_: Exception) {}
+        }
+    }
+
+    fun togglePlayPause() {
+        mediaController?.let { controller ->
+            if (controller.playWhenReady) {
+                controller.pause()
+            } else {
+                controller.play()
+            }
+        }
+    }
+
+    fun getProgress(): Float {
+        val d = if (_duration.value > 0) _duration.value else ((_currentTrack.value?.durationSeconds ?: 0) * 1000L)
+        return if (d > 0) (_playbackPosition.value.toFloat() / d.toFloat()).coerceIn(0f, 1f) else 0f
+    }
+
+    fun seekTo(positionMs: Long) {
+        val target = positionMs.coerceAtLeast(0L)
+        _playbackPosition.value = target
+        anchorPosition = target
+        val now = SystemClock.elapsedRealtime()
+        anchorTimestamp = now
+        lastGroundTruthSync = now
+        lastSeekTimestamp = now
+        isSeeking = true
+        mediaController?.seekTo(target)
+    }
+
+    /** Relative seek used by the double-tap ±10s artwork gesture (see FullPlayerSheet). */
+    fun seekBy(deltaMs: Long) {
+        val duration = _duration.value
+        val target = if (duration > 0) {
+            (_playbackPosition.value + deltaMs).coerceIn(0L, duration)
+        } else {
+            (_playbackPosition.value + deltaMs).coerceAtLeast(0L)
+        }
+        seekTo(target)
+    }
+
+    fun getPositionMs(): Long = _playbackPosition.value
+
+    private var lastSkipPreviousTapWallMs = 0L
+
+    fun skipNext(userInitiated: Boolean = true, isErrorRecovery: Boolean = false) {
+        val controller = mediaController
+        if (controller != null && controller.isCommandAvailable(Player.COMMAND_SEEK_TO_NEXT)) {
+            /* A deliberate user skip clears the failure streak so a transient*/
+            /* error burst can never permanently lock auto-advance.*/
+            if (userInitiated) queueManager.resetErrorCount()
+            _isLoadingTrack.value = true
+            armLoadingTrackWatchdog()
+            controller.seekToNext()
+        } else {
+            val fallbackNext = queueManager.getNextTrack(userInitiated = userInitiated, isErrorRecovery = isErrorRecovery)
+            if (fallbackNext != null) {
+                prepareUiForTrack(fallbackNext)
+            }
+            triggerServicePlayCurrent()
+        }
+    }
+
+    private var loadingTrackWatchdogJob: Job? = null
+
+    /* Watchdog: the service may legitimately fail to resolve any next track*/
+    /* (radio and trending empty). Without this the skip spinner would stay*/
+    /* visible forever, so it self-releases and logs after the timeout.*/
+    private fun armLoadingTrackWatchdog() {
+        loadingTrackWatchdogJob?.cancel()
+        loadingTrackWatchdogJob = viewModelScope.launch {
+            delay(LOADING_TRACK_TIMEOUT_MS)
+            if (_isLoadingTrack.value) {
+                Log.w("KanaVM", "Loading-track spinner timed out; releasing it")
+                _isLoadingTrack.value = false
+            }
+        }
+    }
+
+    private fun releaseLoadingTrack() {
+        loadingTrackWatchdogJob?.cancel()
+        loadingTrackWatchdogJob = null
+        _isLoadingTrack.value = false
+    }
+
+    fun skipPrevious() {
+        val controller = mediaController
+        if (controller != null) {
+            controller.seekToPrevious()
+        } else {
+            val now = SystemClock.elapsedRealtime()
+            val isDoubleTap = (now - lastSkipPreviousTapWallMs) <= 3500L
+            lastSkipPreviousTapWallMs = now
+            if (!isDoubleTap && _playbackPosition.value > 3500L) {
+                seekTo(0L)
+                return
+            }
+            val prevTrack = queueManager.getPreviousTrack()
+            if (prevTrack != null) {
+                prepareUiForTrack(prevTrack)
+            }
+            triggerServicePlayCurrent()
+        }
+    }
+
+    fun toggleShuffle() {
+        queueManager.toggleShuffle()
+    }
+
+    fun toggleRepeat() {
+        queueManager.toggleRepeat()
+        val next = queueManager.repeatMode.value
+        mediaController?.repeatMode = if (next == Player.REPEAT_MODE_ONE) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF
+        syncWidgetState()
+    }
+
+    fun toggleFavorite(track: Track) {
+        val previousFavs = _favorites.value
+        val previousFavoriteFlag = track.isFavorite
+        val currentFavs = previousFavs.toMutableList()
+        val exists = currentFavs.any { it.id == track.id }
+        val newLikeState = !exists
+        if (exists) {
+            currentFavs.removeAll { it.id == track.id }
+        } else {
+            currentFavs.add(0, track.copy(isFavorite = true))
+        }
+        _favorites.value = currentFavs
+        saveStoredFavorites(currentFavs) {
+            /* No self-broadcast here: the VM already has the updated list in memory and*/
+            /* PlaybackService refreshes its notification via the currentTrack collector.*/
+            /* The widget's own toggle path still sends WIDGET_FAVORITES_CHANGED itself.*/
+            syncWidgetState()
+        }
+
+        if (_currentTrack.value?.id == track.id) {
+            val updated = _currentTrack.value?.copy(isFavorite = newLikeState)
+            _currentTrack.value = updated
+            if (updated != null) {
+                queueManager.updateCurrentTrack(updated)
+            }
+        }
+
+        /* Track the optimistic like so a server-authoritative sync does not*/
+        /* delete it before the write is confirmed (and so a failed write can*/
+        /* be reverted instead of leaving one-way local state).*/
+        if (newLikeState) pendingLikedIds.add(track.id) else pendingLikedIds.remove(track.id)
+
+        viewModelScope.launch(Dispatchers.IO) {
+            val loggedIn = zen.kana.app.data.auth.AuthManager.getInstance().isLoggedIn()
+            val success = runCatching {
+                repository.setTrackLikeStatus(track.id, isLiked = newLikeState)
+            }.getOrDefault(false)
+            if (success) {
+                if (newLikeState) confirmedLikedIds.add(track.id) else confirmedLikedIds.remove(track.id)
+                pendingLikedIds.remove(track.id)
+                repository.invalidateHomeCache()
+            } else {
+                pendingLikedIds.remove(track.id)
+                /* Only roll back when a real remote account exists: local-only*/
+                /* favorites (logged out) must keep working offline.*/
+                if (loggedIn) {
+                    withContext(Dispatchers.Main.immediate) {
+                        val reverted = _favorites.value.filterNot { it.id == track.id }.toMutableList()
+                        if (previousFavoriteFlag || previousFavs.any { it.id == track.id }) {
+                            val restored = previousFavs.firstOrNull { it.id == track.id }
+                                ?: track.copy(isFavorite = true)
+                            reverted.add(0, restored)
+                        }
+                        _favorites.value = reverted
+                        saveStoredFavorites(reverted) { syncWidgetState() }
+                        val cur = _currentTrack.value
+                        if (cur != null && cur.id == track.id) {
+                            val restoredFlag = reverted.any { it.id == track.id }
+                            val undoTrack = cur.copy(isFavorite = restoredFlag)
+                            _currentTrack.value = undoTrack
+                            queueManager.updateCurrentTrack(undoTrack)
+                        }
+                    }
+                    Log.w("KanaVM", "Reverted favorite toggle for ${track.id}: server write failed")
+                }
+            }
+        }
+    }
+
+    fun expandPlayer(expand: Boolean) {
+        _isPlayerExpanded.value = expand
+    }
+
+    fun syncLikedSongs() {
+        viewModelScope.launch {
+            val liked = runCatching { repository.getLikedTracks() }.getOrNull() ?: return@launch
+            /* An empty remote response may be a failed/partial fetch; treating it*/
+            /* as truth would wipe every favorite, so keep local state untouched.*/
+            if (liked.isEmpty()) return@launch
+            val remoteIds = liked.mapTo(HashSet()) { it.id }
+            val currentFavs = _favorites.value
+            val existingById = currentFavs.associateBy { it.id }
+            val merged = mutableListOf<Track>()
+            val seen = HashSet<String>()
+            for (track in liked) {
+                if (seen.add(track.id)) {
+                    val existing = existingById[track.id]
+                    val dur = if (track.durationSeconds > 0L) track.durationSeconds else (existing?.durationSeconds ?: 0L)
+                    merged.add(track.copy(durationSeconds = dur, isFavorite = true))
+                }
+            }
+            /* Server is the source of truth for removal: drop local favorites the*/
+            /* account no longer likes, but never drop an optimistic like that is*/
+            /* still awaiting confirmation (pending) or confirmed locally.*/
+            for (localTrack in currentFavs) {
+                if (localTrack.id in remoteIds) continue
+                if (localTrack.id in pendingLikedIds) {
+                    if (seen.add(localTrack.id)) merged.add(localTrack.copy(isFavorite = true))
+                    continue
+                }
+                confirmedLikedIds.remove(localTrack.id)
+            }
+            confirmedLikedIds.retainAll(remoteIds)
+            _favorites.value = merged
+            saveStoredFavorites(merged)
+            val cur = _currentTrack.value
+            if (cur != null) {
+                val isFav = merged.any { it.id == cur.id }
+                if (cur.isFavorite != isFav) {
+                    val updated = cur.copy(isFavorite = isFav)
+                    _currentTrack.value = updated
+                    queueManager.updateCurrentTrack(updated)
+                }
+            }
+        }
+    }
+
+    fun syncUserPlaylists() {
+        viewModelScope.launch {
+            val remotePlaylists = repository.getUserPlaylists()
+            if (remotePlaylists.isNotEmpty()) {
+                playlistManager.upsertSyncedPlaylists(remotePlaylists)
+            }
+        }
+    }
+
+    fun logout() {
+        zen.kana.app.data.auth.AuthManager.getInstance().logout()
+    }
+
+    fun onAppBackgrounded(currentPage: Int) {
+        val snapshot = UiSnapshot(
+            lastPage = currentPage,
+            isPlayerExpanded = _isPlayerExpanded.value,
+            homeSections = _homeSections.value,
+            trendingTracks = _trendingTracks.value
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            UiStateCache.saveSnapshot(getApplication(), snapshot)
+        }
+        progressJob?.cancel()
+        if (lyricsJob?.isActive == true || _currentLyrics.value == null) {
+            lastLyricsLoadedForId = null
+        }
+        lyricsJob?.cancel()
+        searchJob?.cancel()
+        suggestJob?.cancel()
+        genreJob?.cancel()
+    }
+
+    fun onAppForegrounded() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val snapshot = UiStateCache.loadSnapshot(getApplication())
+            if (snapshot != null) {
+                if (_homeSections.value.isEmpty() && snapshot.homeSections.isNotEmpty()) {
+                    _homeSections.value = snapshot.homeSections
+                }
+                if (_trendingTracks.value.isEmpty() && snapshot.trendingTracks.isNotEmpty()) {
+                    _trendingTracks.value = snapshot.trendingTracks
+                }
+            }
+            withContext(Dispatchers.Main) {
+                if (_isPlaying.value) {
+                    startProgressTracking()
+                }
+            }
+            val now = System.currentTimeMillis()
+            val recentlyLoaded = lastHomeLoadedAtMs > 0L && (now - lastHomeLoadedAtMs) < 5 * 60 * 1000L
+            val snapshotStale = snapshot == null || (now - snapshot.savedAtMs) > 5 * 60 * 1000L
+            if (!recentlyLoaded && (snapshotStale || _homeSections.value.isEmpty()) && trendingJob?.isActive != true) {
+                loadTrending()
+            }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        try {
+            getApplication<Application>().unregisterReceiver(mediaActionReceiver)
+        } catch (_: Exception) {}
+        stopProgressTracking()
+        sleepTimerJob?.cancel()
+        suggestJob?.cancel()
+        genreJob?.cancel()
+        searchJob?.cancel()
+        lyricsJob?.cancel()
+        controllerFuture?.let { MediaController.releaseFuture(it) }
+    }
+}

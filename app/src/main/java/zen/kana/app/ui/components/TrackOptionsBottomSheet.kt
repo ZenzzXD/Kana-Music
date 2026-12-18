@@ -1,0 +1,493 @@
+package zen.kana.app.ui.components
+
+import android.content.Context
+import android.content.Intent
+import android.widget.Toast
+import android.graphics.Bitmap
+import android.graphics.drawable.BitmapDrawable
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.outlined.AddCircleOutline
+import androidx.compose.material.icons.outlined.Bedtime
+import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material.icons.outlined.ErrorOutline
+import androidx.compose.material.icons.filled.DownloadDone
+import androidx.compose.material.icons.outlined.BookmarkBorder
+import androidx.compose.material.icons.outlined.FavoriteBorder
+import androidx.compose.material.icons.outlined.FormatListBulleted
+import androidx.compose.material.icons.outlined.Image
+import androidx.compose.material.icons.outlined.QueueMusic
+import androidx.compose.material.icons.outlined.Share
+import androidx.compose.material.icons.outlined.Translate
+import androidx.compose.material.icons.outlined.Tune
+import androidx.compose.material3.Divider
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.FileProvider
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import coil.compose.AsyncImage
+import coil.imageLoader
+import coil.request.ImageRequest
+import coil.request.SuccessResult
+import java.io.File
+import kotlinx.coroutines.launch
+import zen.kana.app.data.share.NowPlayingCard
+import zen.kana.app.R
+import zen.kana.app.data.model.Track
+import zen.kana.app.data.settings.AudioSubQuality
+import zen.kana.app.data.settings.SettingsManager
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.TextButton
+import zen.kana.app.ui.theme.KanaAppTheme
+import zen.kana.app.ui.theme.Typography
+import zen.kana.app.viewmodel.MusicViewModel
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun TrackOptionsBottomSheet(
+    track: Track,
+    viewModel: MusicViewModel,
+    onDismiss: () -> Unit,
+    onOpenLyrics: () -> Unit = {},
+    onOpenQueue: () -> Unit = {},
+    onAddToPlaylist: () -> Unit = {},
+    onOpenSettings: () -> Unit = {},
+    onRemoveFromPlaylist: (() -> Unit)? = null
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val scrollState = rememberScrollState()
+    val colors = KanaAppTheme.colors
+    val context = LocalContext.current
+    val watchLaterTracks by viewModel.watchLaterTracks.collectAsState()
+    val lyricsLang by remember { SettingsManager.getInstance().lyricsLanguage }.collectAsState()
+    val isInWatchLater = remember(watchLaterTracks, track.id) {
+        watchLaterTracks.any { it.id == track.id }
+    }
+    var showSleepTimerDialog by remember { mutableStateOf(false) }
+    /* Scope lepas dari siklus bottom sheet: sheet ditutup tepat saat menu
+       diketuk, jadi scope komposisi akan dibatalkan sebelum render selesai. */
+    val shareScope = remember { CoroutineScope(Dispatchers.Main.immediate + SupervisorJob()) }
+    var showDownloadQualityDialog by remember { mutableStateOf(false) }
+    val offlineTracks by viewModel.offlineTracks.collectAsState()
+    val downloadProgress by viewModel.downloadProgress.collectAsState()
+    val downloadErrors by viewModel.downloadErrors.collectAsState()
+    val activeProgress = downloadProgress[track.id]
+    val downloadError = downloadErrors[track.id]
+    val isOffline = remember(offlineTracks, track.id) { offlineTracks.any { it.track.id == track.id } }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = colors.surface.copy(alpha = 0.96f),
+        dragHandle = {
+            Box(
+                modifier = Modifier
+                    .padding(vertical = 10.dp)
+                    .size(width = 36.dp, height = 4.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(colors.border)
+            )
+        }
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(scrollState)
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 6.dp)
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                AsyncImage(
+                    model = track.thumbnailUrlForDisplay(144),
+                    contentDescription = track.title,
+                    modifier = Modifier
+                        .size(52.dp)
+                        .clip(RoundedCornerShape(8.dp)),
+                    contentScale = ContentScale.Crop
+                )
+
+                Spacer(modifier = Modifier.width(14.dp))
+
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = track.title,
+                        style = Typography.titleMedium.copy(fontSize = 16.sp, fontWeight = FontWeight.Bold),
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = track.artist,
+                        style = Typography.bodySmall.copy(fontSize = 13.sp),
+                        color = colors.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+
+            Divider(color = colors.border.copy(alpha = 0.5f), thickness = 1.dp)
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            if (track.isCollection || track.isArtistProfile) {
+                TrackOptionItem(
+                    icon = Icons.Outlined.FormatListBulleted,
+                    title = "Open ${track.title}",
+                    onClick = {
+                        onDismiss()
+                        viewModel.openBrowseItemDetails(track)
+                    }
+                )
+
+                TrackOptionItem(
+                    icon = Icons.Outlined.QueueMusic,
+                    title = "Play Mix / Album",
+                    onClick = {
+                        onDismiss()
+                        viewModel.playHomeItem(track)
+                    }
+                )
+            }
+
+            TrackOptionItem(
+                icon = Icons.Outlined.Share,
+                title = stringResource(R.string.player_share),
+                onClick = {
+                    onDismiss()
+                    try {
+                        val shareTemplate = context.getString(R.string.player_share_text, track.title, track.artist, track.url)
+                        val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                            putExtra(Intent.EXTRA_TEXT, shareTemplate)
+                            type = "text/plain"
+                        }
+                        val chooser = Intent.createChooser(sendIntent, context.getString(R.string.player_share_via)).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        context.startActivity(chooser)
+                    } catch (_: Exception) {}
+                }
+            )
+
+            TrackOptionItem(
+                icon = Icons.Outlined.Image,
+                title = stringResource(R.string.player_share_image),
+                onClick = {
+                    onDismiss()
+                    val isCurrent = viewModel.currentTrack.value?.id == track.id
+                    val position = if (isCurrent) viewModel.playbackPosition.value else 0L
+                    val duration = if (isCurrent && viewModel.duration.value > 0L) {
+                        viewModel.duration.value
+                    } else {
+                        track.durationSeconds * 1000L
+                    }
+                    val playing = isCurrent && viewModel.isPlaying.value
+                    shareScope.launch {
+                        runCatching {
+                            shareNowPlayingImage(context, track, position, duration, playing)
+                        }.onFailure { error ->
+                            android.util.Log.e("KanaShareImage", "Share image failed", error)
+                            Toast.makeText(
+                                context.applicationContext,
+                                error.message ?: context.getString(R.string.player_share_image_failed),
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }
+            )
+
+            TrackOptionItem(
+                icon = Icons.Outlined.Translate,
+                title = stringResource(R.string.player_lyrics) + " • " + lyricsLang.displayName.substringBefore(" ("),
+                onClick = {
+                    onDismiss()
+                    onOpenLyrics()
+                }
+            )
+
+            TrackOptionItem(
+                icon = if (track.isFavorite) Icons.Default.Favorite else Icons.Outlined.FavoriteBorder,
+                title = if (track.isFavorite) stringResource(R.string.player_liked_saved) else stringResource(R.string.player_add_liked),
+                iconTint = if (track.isFavorite) Color(0xFFFF3B30) else colors.textPrimary,
+                onClick = {
+                    viewModel.toggleFavorite(track)
+                    onDismiss()
+                }
+            )
+
+            TrackOptionItem(
+                icon = if (isInWatchLater) Icons.Default.Bookmark else Icons.Outlined.BookmarkBorder,
+                title = if (isInWatchLater) stringResource(R.string.player_remove_watch_later) else stringResource(R.string.player_save_watch_later),
+                iconTint = if (isInWatchLater) colors.accent else colors.textPrimary,
+                onClick = {
+                    viewModel.toggleWatchLater(track)
+                    onDismiss()
+                }
+            )
+
+            /* A failed download shows its concrete reason instead of reverting to
+               a neutral "Download Offline" label; tapping it opens the quality
+               picker again so a retry is one gesture away. */
+            TrackOptionItem(
+                icon = when {
+                    downloadError != null -> Icons.Outlined.ErrorOutline
+                    isOffline -> Icons.Default.DownloadDone
+                    else -> Icons.Outlined.Download
+                },
+                title = when {
+                    downloadError != null -> stringResource(
+                        R.string.player_download_failed_short,
+                        downloadError
+                    )
+                    activeProgress != null -> stringResource(R.string.player_downloading_percent, (activeProgress * 100).toInt())
+                    isOffline -> stringResource(R.string.player_remove_offline)
+                    else -> stringResource(R.string.player_download_offline)
+                },
+                iconTint = when {
+                    downloadError != null -> Color(0xFFFF3B30)
+                    isOffline -> colors.accent
+                    else -> colors.textPrimary
+                },
+                onClick = {
+                    if (isOffline) {
+                        viewModel.deleteOfflineTrack(track.id)
+                        onDismiss()
+                    } else if (activeProgress == null) {
+                        showDownloadQualityDialog = true
+                    }
+                }
+            )
+            if (downloadError != null) {
+                Text(
+                    text = stringResource(R.string.player_download_failed_hint),
+                    style = Typography.bodySmall.copy(fontSize = 12.sp),
+                    color = colors.textMuted,
+                    modifier = Modifier.padding(start = 4.dp, bottom = 8.dp)
+                )
+            }
+
+            TrackOptionItem(
+                icon = Icons.Outlined.AddCircleOutline,
+                title = stringResource(R.string.player_add_to_playlist),
+                onClick = {
+                    onAddToPlaylist()
+                    onDismiss()
+                }
+            )
+
+            if (onRemoveFromPlaylist != null) {
+                TrackOptionItem(
+                    icon = Icons.Default.DeleteOutline,
+                    title = stringResource(R.string.lib_remove_from_playlist),
+                    iconTint = Color(0xFFFF3B30),
+                    onClick = {
+                        onRemoveFromPlaylist()
+                    }
+                )
+            }
+
+            TrackOptionItem(
+                icon = Icons.Outlined.QueueMusic,
+                title = stringResource(R.string.player_add_to_queue),
+                onClick = {
+                    viewModel.addToQueue(track)
+                    onDismiss()
+                }
+            )
+
+            TrackOptionItem(
+                icon = Icons.Outlined.FormatListBulleted,
+                title = stringResource(R.string.player_go_to_queue),
+                onClick = {
+                    onDismiss()
+                    onOpenQueue()
+                }
+            )
+
+            TrackOptionItem(
+                icon = Icons.Outlined.Bedtime,
+                title = stringResource(R.string.sleep_timer_title),
+                onClick = {
+                    showSleepTimerDialog = true
+                }
+            )
+
+            TrackOptionItem(
+                icon = Icons.Outlined.Tune,
+                title = stringResource(R.string.player_audio_settings),
+                onClick = {
+                    onDismiss()
+                    onOpenSettings()
+                }
+            )
+
+            Spacer(modifier = Modifier.height(24.dp))
+        }
+    }
+
+    if (showDownloadQualityDialog) {
+        AlertDialog(
+            onDismissRequest = { showDownloadQualityDialog = false },
+            title = { Text(stringResource(R.string.player_choose_download_quality), style = Typography.titleLarge, color = colors.textPrimary) },
+            text = {
+                Column {
+                    AudioSubQuality.values().forEach { sub ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    viewModel.downloadTrack(track, sub)
+                                    showDownloadQualityDialog = false
+                                    onDismiss()
+                                }
+                                .padding(vertical = 10.dp, horizontal = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text(sub.badge, style = Typography.bodyMedium, fontWeight = FontWeight.Bold, color = colors.textPrimary)
+                                Text(sub.subtitleId, style = Typography.bodySmall, color = colors.textMuted)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showDownloadQualityDialog = false }) {
+                    Text(stringResource(R.string.lib_cancel), color = colors.textMuted)
+                }
+            },
+            containerColor = colors.surface.copy(alpha = 0.96f)
+        )
+    }
+
+    if (showSleepTimerDialog) {
+        SleepTimerDialog(
+            viewModel = viewModel,
+            onDismiss = {
+                showSleepTimerDialog = false
+                onDismiss()
+            }
+        )
+    }
+}
+
+@Composable
+private fun TrackOptionItem(
+    icon: ImageVector,
+    title: String,
+    iconTint: Color = KanaAppTheme.colors.textPrimary,
+    onClick: () -> Unit
+) {
+    val colors = KanaAppTheme.colors
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .clickable { onClick() }
+            .padding(vertical = 13.dp, horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = title,
+            tint = iconTint,
+            modifier = Modifier.size(23.dp)
+        )
+        Spacer(modifier = Modifier.width(16.dp))
+        Text(
+            text = title,
+            style = Typography.bodyLarge.copy(fontSize = 15.sp, fontWeight = FontWeight.SemiBold),
+            color = colors.textPrimary
+        )
+    }
+}
+
+private suspend fun shareNowPlayingImage(
+    context: Context,
+    track: Track,
+    positionMs: Long,
+    durationMs: Long,
+    isPlaying: Boolean
+) {
+    val loader = context.imageLoader
+    val request = ImageRequest.Builder(context)
+        .data(track.thumbnailUrlForDisplay(720))
+        .allowHardware(false)
+        .build()
+    val artwork = ((loader.execute(request) as? SuccessResult)?.drawable as? BitmapDrawable)?.bitmap
+    val dir = File(context.cacheDir, "shared").apply { mkdirs() }
+    val file = File(dir, "now_playing_${track.id.hashCode()}.png")
+    NowPlayingCard.render(
+        artwork = artwork,
+        title = track.title,
+        artist = track.artist,
+        positionMs = positionMs,
+        durationMs = durationMs,
+        isPlaying = isPlaying,
+        outputFile = file
+    )
+    val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+    val intent = Intent(Intent.ACTION_SEND).apply {
+        type = "image/png"
+        putExtra(Intent.EXTRA_STREAM, uri)
+        putExtra(
+            Intent.EXTRA_TEXT,
+            context.getString(R.string.player_share_text, track.title, track.artist, track.url)
+        )
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    context.startActivity(
+        Intent.createChooser(intent, context.getString(R.string.player_share_via))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    )
+}

@@ -5,15 +5,17 @@ plugins {
 }
 
 android {
-    namespace = "com.ayashii.kuro"
+    namespace = "zen.kana.app"
     compileSdk = 34
 
+    buildDir = File("/var/tmp/kana-build/app")
+
     defaultConfig {
-        applicationId = "com.ayashii.kuro"
+        applicationId = "zen.kana.app"
         minSdk = 26
         targetSdk = 34
-        versionCode = 73
-        versionName = "4.0.3"
+        versionCode = 107
+        versionName = "4.0.37"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {
@@ -33,25 +35,22 @@ android {
 
     signingConfigs {
         create("release") {
-            storeFile = file(System.getenv("KURO_KEYSTORE_FILE") ?: "missing-release.keystore")
-            storePassword = System.getenv("KURO_STORE_PASSWORD")
-            keyAlias = System.getenv("KURO_KEY_ALIAS")
-            keyPassword = System.getenv("KURO_KEY_PASSWORD")
+            // Keystore tetap agar update tidak perlu uninstall (signature konsisten).
+            storeFile = file("kana-release.keystore")
+            storePassword = "kana123456"
+            keyAlias = "kana"
+            keyPassword = "kana123456"
         }
     }
 
     buildTypes {
         release {
-            isMinifyEnabled = true
-            isShrinkResources = true
+            isMinifyEnabled = false
+            isShrinkResources = false
             signingConfig = signingConfigs.getByName("release")
-            proguardFiles(
-                getDefaultProguardFile("proguard-android-optimize.txt"),
-                "proguard-rules.pro"
-            )
         }
         debug {
-            applicationIdSuffix = ".debug"
+            signingConfig = signingConfigs.getByName("release")
         }
     }
     compileOptions {
