@@ -328,4 +328,6 @@ You</string>
     <string name="settings_developer_badge">DEVELOPER</string>
     <string name="settings_developer_role">Developer &amp; Maintainer</string>
     <string name="settings_fork_title">Fork of Kuro</string>
+    <string name="settings_stream_info">Show stream info</string>
+    <string name="settings_stream_info_desc">Codec, bitrate and audio extension under the player controls</string>
 </resources>

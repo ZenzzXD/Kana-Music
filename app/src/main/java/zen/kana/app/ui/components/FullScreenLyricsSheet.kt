@@ -298,81 +298,33 @@ fun FullScreenLyricsSheet(
         }
     }
 
-    /* ── Kamera lirik: pengikut kontinu yang mulus ────────────────────────────
-       Tiap frame daftar ditarik pelan ke posisi tengah baris aktif memakai
-       dispatchRawDelta (delta scroll mentah, sama seperti saat pengguna
-       menggulir manual), jadi gerakannya kontinu dan tidak "patah-patah"
-       antar baris: kecepatan tinggi saat jauh, lalu melambat mulus.
-       Tidak ada scroll mutasi/animasi yang bisa berebut dengan gesture
-       pengguna. Manual scroll menjeda kamera MANUAL_SCROLL_PAUSE_MS lalu
-       kamera mengikuti baris aktif lagi. */
-    LaunchedEffect(sanitizedLyrics, isDismissRequested) {
+    /* ── Kamera lirik: baris aktif diletakkan di TENGAH area lirik ────────────
+       Animasi scroll deterministik per baris aktif; gestur pengguna
+       membatalkannya otomatis, dan kamera menunggu sebentar setelah
+       pengguna menggulir manual sebelum mengambil alih lagi. */
+    val densityPx = androidx.compose.ui.platform.LocalDensity.current.density
+    LaunchedEffect(activeIndex, sanitizedLyrics, isUserDragging) {
         if (isDismissRequested) return@LaunchedEffect
+        if (isUserDragging) return@LaunchedEffect
+        val idx = activeIndex
         val lines = sanitizedLyrics?.lines ?: emptyList()
-        if (lines.isEmpty()) return@LaunchedEffect
-        // Pegas kritikal (bukan sekadar pendekatan eksponensial): kecepatan
-        // dibawa antar baris sehingga gerak tidak pernah berhenti mendadak
-        // saat ganti lirik. Periode 0.55 s terasa seperti fling manual.
-        val omega = 2f * Math.PI.toFloat() / 0.55f
-        var velocity = 0f
-        var lastFrameNs = 0L
-        while (true) {
-            val nowNs = androidx.compose.runtime.withFrameNanos { it }
-            val dtSec = if (lastFrameNs == 0L) 0f
-                else ((nowNs - lastFrameNs) / 1_000_000_000f).coerceIn(0f, 0.05f)
-            lastFrameNs = nowNs
-            if (dtSec <= 0f) continue
-            if (isUserDragging) {
-                velocity = 0f
-                continue
-            }
-            val paused = lastUserScrollAtMs != 0L &&
-                SystemClock.elapsedRealtime() - lastUserScrollAtMs < MANUAL_SCROLL_PAUSE_MS
-            if (paused) {
-                velocity = 0f
-                continue
-            }
-
-            val idx = activeIndex
-            if (idx < 0 || idx >= lines.size) continue
-            val layout = listState.layoutInfo
-            val viewportHeight = layout.viewportSize.height
-            if (viewportHeight <= 0) continue
-            val targetCenter = viewportHeight * ACTIVE_LINE_LANDING_FRACTION
-            val info = layout.visibleItemsInfo.firstOrNull { it.index == idx }
-            if (info == null) {
-                velocity = 0f
-                val firstIdx = layout.visibleItemsInfo.firstOrNull()?.index ?: 0
-                val lastIdx = layout.visibleItemsInfo.lastOrNull()?.index ?: 0
-                val linesAway = when {
-                    idx > lastIdx -> idx - lastIdx
-                    idx < firstIdx -> firstIdx - idx
-                    else -> 0
-                }
-                if (linesAway > 10) {
-                    // Jauh (seek / ganti lagu): lompat dekat target.
-                    try {
-                        listState.scrollToItem(idx)
-                    } catch (e: kotlinx.coroutines.CancellationException) {
-                        coroutineContext.ensureActive()
-                    }
-                } else {
-                    // Dekat: susulkan cepat tapi tetap mulus (jangan lompat).
-                    val direction = if (idx > lastIdx) 1f else -1f
-                    val speedFactor = (dtSec / 0.016f).coerceIn(0.5f, 1.5f)
-                    listState.dispatchRawDelta(direction * viewportHeight * 0.10f * speedFactor)
-                }
-            } else {
-                val delta = (info.offset + info.size / 2f) - targetCenter
-                if (kotlin.math.abs(delta) <= 0.05f && kotlin.math.abs(velocity) < 2f) {
-                    velocity = 0f
-                    continue
-                }
-                // Redaman kritikal: a = ω²·x − 2ω·v
-                val accel = omega * omega * delta - 2f * omega * velocity
-                velocity = (velocity + accel * dtSec).coerceIn(-6000f, 6000f)
-                listState.dispatchRawDelta(velocity * dtSec)
-            }
+        if (idx < 0 || idx >= lines.size) return@LaunchedEffect
+        val elapsed = SystemClock.elapsedRealtime() - lastUserScrollAtMs
+        if (lastUserScrollAtMs != 0L && elapsed < MANUAL_SCROLL_PAUSE_MS) {
+            kotlinx.coroutines.delay(MANUAL_SCROLL_PAUSE_MS - elapsed)
+            if (isUserDragging) return@LaunchedEffect
+        }
+        val layout = listState.layoutInfo
+        val viewportHeight = layout.viewportSize.height
+        if (viewportHeight <= 0) return@LaunchedEffect
+        val info = layout.visibleItemsInfo.firstOrNull { it.index == idx }
+        val itemHeight = info?.size ?: (72f * densityPx).toInt()
+        val topPadPx = maxOf(viewportHeight / 2f - 22f * densityPx, 24f * densityPx)
+        val targetOffset = (topPadPx - viewportHeight / 2f + itemHeight / 2f).toInt()
+        try {
+            listState.animateScrollToItem(idx, targetOffset)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            coroutineContext.ensureActive()
         }
     }
 

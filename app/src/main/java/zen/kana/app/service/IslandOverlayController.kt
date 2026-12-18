@@ -164,7 +164,7 @@ class IslandOverlayController(
     private fun update(track: Track) {
         holder.track = track
         holder.isPlaying = player.isPlaying
-        holder.isBuffering = player.playbackState == Player.STATE_BUFFERING
+        holder.isBuffering = player.playbackState == Player.STATE_BUFFERING && player.playWhenReady
         holder.durationMs = if (player.duration > 0L) player.duration else track.durationSeconds * 1000L
         holder.positionProvider = { player.currentPosition }
         holder.positionMs = player.currentPosition

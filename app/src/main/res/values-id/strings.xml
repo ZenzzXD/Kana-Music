@@ -327,4 +327,6 @@ Untukmu</string>
     <string name="settings_developer_badge">DEVELOPER</string>
     <string name="settings_developer_role">Pengembang &amp; Pemelihara</string>
     <string name="settings_fork_title">Fork dari Kuro</string>
+    <string name="settings_stream_info">Tampilkan info stream</string>
+    <string name="settings_stream_info_desc">Codec, bitrate, dan ekstensi audio di bawah kontrol pemutar</string>
 </resources>

@@ -237,6 +237,9 @@ class SettingsManager private constructor(private val context: Context) {
     private val _autoTranslate = MutableStateFlow(prefs.getBoolean(KEY_AUTO_TRANSLATE, true))
     val autoTranslate: StateFlow<Boolean> = _autoTranslate.asStateFlow()
 
+    private val _showStreamInfo = MutableStateFlow(prefs.getBoolean(KEY_SHOW_STREAM_INFO, true))
+    val showStreamInfo: StateFlow<Boolean> = _showStreamInfo.asStateFlow()
+
     private val _islandEnabled = MutableStateFlow(prefs.getBoolean(KEY_ISLAND_ENABLED, true))
     val islandEnabled: StateFlow<Boolean> = _islandEnabled.asStateFlow()
 
@@ -482,6 +485,11 @@ class SettingsManager private constructor(private val context: Context) {
         prefs.edit().putBoolean(KEY_AUTO_TRANSLATE, enabled).apply()
     }
 
+    fun setShowStreamInfo(enabled: Boolean) {
+        _showStreamInfo.value = enabled
+        prefs.edit().putBoolean(KEY_SHOW_STREAM_INFO, enabled).apply()
+    }
+
     fun setIslandEnabled(enabled: Boolean) {
         _islandEnabled.value = enabled
         prefs.edit().putBoolean(KEY_ISLAND_ENABLED, enabled).apply()
@@ -688,6 +696,7 @@ class SettingsManager private constructor(private val context: Context) {
         private const val KEY_AUDIO_QUALITY = "audio_quality"
         private const val KEY_AUDIO_SUB_QUALITY = "audio_sub_quality"
         private const val KEY_AUTO_TRANSLATE = "lyrics_auto_translate"
+        private const val KEY_SHOW_STREAM_INFO = "show_stream_info"
         private const val KEY_ISLAND_ENABLED = "island_enabled"
         private const val KEY_ISLAND_OVERLAY_ENABLED = "island_overlay_enabled"
         private const val KEY_ISLAND_MODE = "island_mode"

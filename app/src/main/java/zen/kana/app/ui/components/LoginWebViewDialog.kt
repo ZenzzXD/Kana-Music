@@ -63,6 +63,16 @@ private fun isTrustedGoogleAuthHost(url: String?): Boolean {
         host.endsWith(".googleusercontent.com")
 }
 
+private fun isYoutubeHost(url: String?): Boolean {
+    if (url.isNullOrBlank()) return false
+    val host = try {
+        Uri.parse(url).host?.lowercase() ?: return false
+    } catch (_: Exception) {
+        return false
+    }
+    return host == "youtube.com" || host.endsWith(".youtube.com")
+}
+
 private fun isInitialSignInEntryUrl(url: String?): Boolean {
     if (url.isNullOrBlank()) return true
     val lower = url.lowercase()
@@ -245,7 +255,7 @@ fun LoginWebViewDialog(
                                     cookies.contains("__Secure-3PAPISID=") ||
                                     cookies.contains("__Secure-1PAPISID=")
 
-                                if (!hasAuth || !currentUrl.contains("music.youtube.com")) {
+                                if (!hasAuth || !isYoutubeHost(currentUrl)) {
                                     return
                                 }
 
@@ -367,15 +377,30 @@ fun LoginWebViewDialog(
                                     val currentUrl = url ?: ""
                                     canNavigateBack = view?.canGoBack() == true && !isInitialSignInEntryUrl(currentUrl)
                                     if (!isTrustedGoogleAuthHost(currentUrl)) return
-                                    if (currentUrl.contains("music.youtube.com") && !isDisposed) {
-                                        pendingCheckRunnable?.let { view?.removeCallbacks(it) }
-                                        val r = Runnable {
-                                            if (!isDisposed && !hasCompletedLogin) {
-                                                extractAndFinalizeLogin(view, currentUrl)
-                                            }
+                                    if (isYoutubeHost(currentUrl) && !isDisposed && view != null) {
+                                        pendingCheckRunnable?.let { view.removeCallbacks(it) }
+                                        var attempts = 0
+                                        lateinit var poll: Runnable
+                                        poll = Runnable {
+                                            if (isDisposed || hasCompletedLogin) return@Runnable
+                                            val liveUrl = view.url ?: ""
+                                            if (!isYoutubeHost(liveUrl) || attempts++ > 160) return@Runnable
+                                            extractAndFinalizeLogin(view, liveUrl)
+                                            if (!hasCompletedLogin) view.postDelayed(poll, 800L)
                                         }
-                                        pendingCheckRunnable = r
-                                        view?.postDelayed(r, 650L)
+                                        pendingCheckRunnable = poll
+                                        view.postDelayed(poll, 650L)
+                                    }
+                                }
+
+                                override fun onReceivedError(
+                                    view: WebView?,
+                                    request: WebResourceRequest?,
+                                    error: android.webkit.WebResourceError?
+                                ) {
+                                    super.onReceivedError(view, request, error)
+                                    if (request?.isForMainFrame == true) {
+                                        isLoading = false
                                     }
                                 }
                             }

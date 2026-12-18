@@ -144,6 +144,8 @@ import zen.kana.app.data.lyrics.LyricsData
 import zen.kana.app.data.lyrics.karaokeWords
 import zen.kana.app.data.lyrics.sungWordIndexAt
 import zen.kana.app.data.model.Track
+import zen.kana.app.data.settings.AudioSubQuality
+import zen.kana.app.data.settings.SettingsManager
 import zen.kana.app.ui.motion.rememberKanaHaptics
 import zen.kana.app.ui.motion.KanaMotion.defaultEffects
 import zen.kana.app.ui.motion.KanaMotion.spatialSpring
@@ -183,6 +185,9 @@ fun FullPlayerSheet(
 
     val currentLyrics by viewModel.currentLyrics.collectAsState()
     val audioDeviceState by viewModel.audioDeviceState.collectAsState()
+    val settingsManager = remember { SettingsManager.getInstance() }
+    val showStreamInfo by settingsManager.showStreamInfo.collectAsState()
+    val activeSubQuality by settingsManager.audioSubQuality.collectAsState()
     val relatedTracks by viewModel.relatedTracks.collectAsState()
     val downloadProgress by viewModel.downloadProgress.collectAsState()
     val downloadErrors by viewModel.downloadErrors.collectAsState()
@@ -998,6 +1003,11 @@ fun FullPlayerSheet(
                             modifier = Modifier.size(24.dp)
                         )
                     }
+                }
+
+                if (showStreamInfo) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    StreamInfoCapsule(subQuality = activeSubQuality)
                 }
 
                 Spacer(modifier = Modifier.height(14.dp))
@@ -2021,6 +2031,47 @@ private fun ArtworkPagerSection(
                     contentDescription = null,
                     tint = PureWhite,
                     modifier = Modifier.size(40.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun StreamInfoCapsule(subQuality: AudioSubQuality) {
+    val colors = KanaAppTheme.colors
+    val codec = if (subQuality.preferOpus) "Opus" else "AAC"
+    val extension = if (subQuality.preferOpus) "webm" else "m4a"
+    val labels = listOf(codec, "${subQuality.targetBitrate} kbps", extension)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp),
+        horizontalArrangement = Arrangement.Center
+    ) {
+        Row(
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(colors.card.copy(alpha = 0.45f))
+                .border(0.6.dp, colors.border.copy(alpha = 0.5f), CircleShape)
+                .padding(horizontal = 12.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            labels.forEachIndexed { index, label ->
+                if (index > 0) {
+                    Text(
+                        text = " · ",
+                        fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                        fontSize = 10.sp,
+                        color = colors.textMuted.copy(alpha = 0.6f)
+                    )
+                }
+                Text(
+                    text = label,
+                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                    fontSize = 10.sp,
+                    letterSpacing = 0.4.sp,
+                    color = colors.textMuted
                 )
             }
         }

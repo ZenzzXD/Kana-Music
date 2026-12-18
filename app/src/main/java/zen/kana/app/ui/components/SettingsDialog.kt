@@ -131,6 +131,7 @@ fun SettingsDialog(
     val currentSubQuality by settingsManager.audioSubQuality.collectAsState()
     val autoTranslate by settingsManager.autoTranslate.collectAsState()
     val islandEnabled by settingsManager.islandEnabled.collectAsState()
+    val showStreamInfo by settingsManager.showStreamInfo.collectAsState()
     val islandOverlayEnabled by settingsManager.islandOverlayEnabled.collectAsState()
     var showDeveloperPage by rememberSaveable { mutableStateOf(false) }
     val downloadTreeUri by settingsManager.downloadTreeUri.collectAsState()
@@ -192,6 +193,16 @@ fun SettingsDialog(
             decorFitsSystemWindows = false
         )
     ) {
+        val dialogView = LocalView.current
+        LaunchedEffect(dialogView) {
+            val window = (dialogView.parent as? androidx.compose.ui.window.DialogWindowProvider)?.window
+                ?: return@LaunchedEffect
+            window.setLayout(
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT,
+                android.view.ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS)
+        }
         Surface(
             modifier = Modifier.fillMaxSize(),
             color = colors.background
@@ -249,6 +260,42 @@ fun SettingsDialog(
                             subtitle = "${stringResource(currentQuality.titleRes)} • ${currentSubQuality.badge}",
                             onClick = { showAudioQualityPicker = true }
                         )
+                        SettingsRowDivider()
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                SettingsIconBadge(icon = Icons.Outlined.GraphicEq)
+                                Spacer(modifier = Modifier.width(12.dp))
+                                Column {
+                                    Text(
+                                        text = stringResource(R.string.settings_stream_info),
+                                        style = Typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = colors.textPrimary
+                                    )
+                                    Text(
+                                        text = stringResource(R.string.settings_stream_info_desc),
+                                        style = Typography.bodySmall,
+                                        color = colors.textMuted,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.width(10.dp))
+                            zen.kana.app.ui.design.CupertinoSwitch(
+                                checked = showStreamInfo,
+                                onCheckedChange = { settingsManager.setShowStreamInfo(it) }
+                            )
+                        }
                         SettingsRowDivider()
                         SettingsActionRow(
                             icon = Icons.Outlined.Download,
