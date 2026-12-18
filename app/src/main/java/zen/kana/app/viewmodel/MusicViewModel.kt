@@ -340,6 +340,10 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     /* LANE-B: uses the existing `queueIndexState` (lane A) for reactive queue index reads.*/
 
+    fun playNext(track: Track) {
+        queueManager.addToQueueNext(track)
+    }
+
     fun addToQueue(track: Track) {
         queueManager.addToQueue(track)
     }

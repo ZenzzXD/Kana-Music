@@ -151,6 +151,8 @@ fun SearchScreen(
     var showQueueSheet by rememberSaveable { mutableStateOf(false) }
     var showLoginWebView by rememberSaveable { mutableStateOf(false) }
     var showSettingsDialog by rememberSaveable { mutableStateOf(false) }
+    var showTogether by rememberSaveable { mutableStateOf(false) }
+    val togetherViewModel: zen.kana.app.viewmodel.TogetherViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
     /* Nama penyanyi yang halaman info-nya sedang dibuka (dari tab Artists). */
     var artistInfoName by rememberSaveable { mutableStateOf<String?>(null) }
     var swipeBackOffsetX by remember { mutableFloatStateOf(0f) }
@@ -1285,6 +1287,7 @@ fun SearchScreen(
                 showProfileMenu = false
                 showSettingsDialog = true
             },
+            onOpenTogetherClick = { showTogether = true },
             onDismiss = { showProfileMenu = false }
         )
     }
@@ -1293,6 +1296,14 @@ fun SearchScreen(
         QueueBottomSheet(
             viewModel = viewModel,
             onDismiss = { showQueueSheet = false }
+        )
+    }
+
+    if (showTogether) {
+        TogetherScreen(
+            togetherViewModel = togetherViewModel,
+            musicViewModel = viewModel,
+            onDismiss = { showTogether = false }
         )
     }
 

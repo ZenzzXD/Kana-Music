@@ -20,6 +20,7 @@ interface IPlayerQueueManager {
     fun playTrack(track: Track, newQueue: List<Track> = emptyList())
     fun playTrackAtIndex(index: Int)
     fun addToQueue(track: Track)
+    fun addToQueueNext(track: Track)
     fun removeFromQueue(index: Int): Boolean
     fun moveQueueItem(fromIndex: Int, toIndex: Int): Boolean
     fun clearUpcomingQueue()
@@ -209,6 +210,26 @@ object PlayerQueueManager : IPlayerQueueManager {
                     /* when constructed at nearly identical times.*/
                     val randomPos = rng.nextInt(shuffleDeck.size + 1)
                     shuffleDeck.add(randomPos, newIndex)
+                }
+            }
+            _queueState.value = queue.toList()
+        }
+    }
+
+    override fun addToQueueNext(track: Track) {
+        synchronized(lock) {
+            if (queue.isEmpty() || _currentIndex.value == -1) {
+                queue.add(track)
+                _currentIndex.value = queue.size - 1
+                _currentTrack.value = track
+            } else {
+                val insertAt = (_currentIndex.value + 1).coerceIn(0, queue.size)
+                queue.add(insertAt, track)
+                val remappedDeck = shuffleDeck.map { if (it >= insertAt) it + 1 else it }
+                shuffleDeck.clear()
+                shuffleDeck.addAll(remappedDeck)
+                if (_isShuffle.value) {
+                    shuffleDeck.add(0, insertAt)
                 }
             }
             _queueState.value = queue.toList()

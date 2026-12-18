@@ -167,6 +167,7 @@ fun SettingsDialog(
     var showDownloadQualityPicker by remember { mutableStateOf(false) }
     var showAppLangPicker by remember { mutableStateOf(false) }
     var showLyricsLangPicker by remember { mutableStateOf(false) }
+    var showEqualizerSheet by remember { mutableStateOf(false) }
 
     val scrollState = rememberScrollState()
 
@@ -259,6 +260,13 @@ fun SettingsDialog(
                             title = stringResource(R.string.settings_audio_quality),
                             subtitle = "${stringResource(currentQuality.titleRes)} • ${currentSubQuality.badge}",
                             onClick = { showAudioQualityPicker = true }
+                        )
+                        SettingsRowDivider()
+                        SettingsActionRow(
+                            icon = Icons.Outlined.GraphicEq,
+                            title = stringResource(R.string.settings_equalizer),
+                            subtitle = stringResource(R.string.settings_equalizer_desc),
+                            onClick = { showEqualizerSheet = true }
                         )
                         SettingsRowDivider()
                         Row(
@@ -764,6 +772,10 @@ fun SettingsDialog(
 
     if (showDeveloperPage) {
         DeveloperPage(onDismiss = { showDeveloperPage = false })
+    }
+
+    if (showEqualizerSheet) {
+        EqualizerSheet(onDismiss = { showEqualizerSheet = false })
     }
 
     if (showAudioQualityPicker) {

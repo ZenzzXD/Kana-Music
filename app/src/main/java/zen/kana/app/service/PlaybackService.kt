@@ -744,6 +744,7 @@ class PlaybackService : MediaSessionService() {
             if (sessionId == 0) return
             val engine = EqualizerEngineHolder.get(this)
             if (engine.attach(sessionId)) {
+                zen.kana.app.data.audio.EqualizerSettings.applyTo(engine, this)
                 Log.d(TAG, "Equalizer attached, session=$sessionId")
             }
         } catch (e: Throwable) {

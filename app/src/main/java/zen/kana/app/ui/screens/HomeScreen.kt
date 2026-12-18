@@ -213,6 +213,8 @@ fun HomeScreen(
     var showProfileMenu by rememberSaveable { mutableStateOf(false) }
     var showLoginWebView by rememberSaveable { mutableStateOf(false) }
     var showSettingsDialog by rememberSaveable { mutableStateOf(false) }
+    var showTogether by rememberSaveable { mutableStateOf(false) }
+    val togetherViewModel: zen.kana.app.viewmodel.TogetherViewModel = androidx.lifecycle.viewmodel.compose.viewModel()
     var showRecentsDialog by rememberSaveable { mutableStateOf(false) }
     var showQueueSheet by rememberSaveable { mutableStateOf(false) }
     var trackForPlaylist by remember { mutableStateOf<Track?>(null) }
@@ -535,7 +537,16 @@ fun HomeScreen(
             onLoginClick = { showLoginWebView = true },
             onLogoutClick = { viewModel.logout() },
             onOpenSettingsClick = { showSettingsDialog = true },
+            onOpenTogetherClick = { showTogether = true },
             onDismiss = { showProfileMenu = false }
+        )
+    }
+
+    if (showTogether) {
+        TogetherScreen(
+            togetherViewModel = togetherViewModel,
+            musicViewModel = viewModel,
+            onDismiss = { showTogether = false }
         )
     }
 

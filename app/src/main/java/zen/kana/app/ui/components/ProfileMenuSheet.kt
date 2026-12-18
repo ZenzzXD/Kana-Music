@@ -25,6 +25,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.outlined.AccountCircle
 import androidx.compose.material.icons.outlined.BarChart
+import androidx.compose.material.icons.outlined.Groups
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Logout
 import androidx.compose.material.icons.outlined.Settings
@@ -68,6 +69,7 @@ fun ProfileMenuSheet(
     onLoginClick: () -> Unit = {},
     onLogoutClick: () -> Unit = {},
     onOpenSettingsClick: () -> Unit = {},
+    onOpenTogetherClick: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val colors = KanaAppTheme.colors
@@ -276,6 +278,16 @@ fun ProfileMenuSheet(
                     title = stringResource(R.string.home_recently_played),
                     subtitle = stringResource(R.string.profile_recents_sub, recentlyPlayed.size),
                     onClick = { showRecentsDialog = true }
+                )
+
+                DrawerMenuItem(
+                    icon = Icons.Outlined.Groups,
+                    title = stringResource(R.string.together_title),
+                    subtitle = stringResource(R.string.together_subtitle),
+                    onClick = {
+                        onDismiss()
+                        onOpenTogetherClick()
+                    }
                 )
 
                 DrawerMenuItem(
